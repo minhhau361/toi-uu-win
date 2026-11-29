@@ -1638,7 +1638,17 @@ ensure_env() {
     echo "$want" > "$ENV_STAMP"
   fi
   ensure_xvnc_name
+  ensure_pybin
   ensure_gradle
+}
+
+# Web server chạy bằng Python HỆ THỐNG (PATH của sandbox có thể trỏ tới python khác, thiếu aiohttp)
+PYBIN=/usr/bin/python3
+ensure_pybin() {
+  "$PYBIN" -c 'import aiohttp' >/dev/null 2>&1 && return 0
+  run_task "Đang cài python3-aiohttp" "aiohttp" apt_do install -y --reinstall python3-aiohttp || true
+  "$PYBIN" -c 'import aiohttp' >/dev/null 2>&1 \
+    || die "Python hệ thống ($PYBIN) vẫn thiếu aiohttp. Thử: sudo apt-get install --reinstall python3-aiohttp"
 }
 
 # Một số bản Debian/Ubuntu chỉ có Xtigervnc: tạo tên Xvnc cho script
@@ -1917,7 +1927,7 @@ start_web() {
     pkill -f -- "$ROOT/server.py" 2>/dev/null || true; sleep 1
   fi
   echo "$sum" > "$RUN/server.sum"
-  detach web python3 "$ROOT/server.py"
+  detach web "$PYBIN" "$ROOT/server.py"
   if wait_for "Đang bật web server" 20 "" web_ready; then
     ok "Web server + clipboard + bàn phím Việt  ${c_dim}:$WEB_PORT · gzip · cache${c_0}"
   else
