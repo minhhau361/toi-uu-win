@@ -2,6 +2,7 @@
 # =============================================================================
 #  vps.sh  -  XFCE Remote Console cho GitHub Codespaces / Debian / Ubuntu
 #             (TigerVNC + noVNC + Cloudflare) - cài bằng apt
+#             Âm thanh hai chiều (PulseAudio) · tự dùng GPU nếu có (VirtualGL/EGL)
 #             Desktop: XFCE thuần (có đủ nút thu nhỏ / phóng to / đóng)
 #             Web: giao diện điều khiển + bộ gõ Telex/VNI chạy trên trình duyệt
 #
@@ -10,6 +11,7 @@
 #     bash vps.sh status          # xem trạng thái + link
 #     bash vps.sh url             # in link hiện tại
 #     bash vps.sh logs            # xem log
+#     bash vps.sh gpu             # xem chẩn đoán GPU
 #     bash vps.sh restart         # tắt rồi chạy lại mọi thứ (mất cửa sổ đang mở)
 #     bash vps.sh stop            # tắt mọi thứ
 #     bash vps.sh update-chrome   # cài lại Chrome bản mới nhất
@@ -38,6 +40,7 @@ GEOMETRY="${VPS_GEOMETRY:-1600x900}"
 WEB_PORT="${VPS_WEB_PORT:-8080}"
 VNC_PORT=5901
 NOVNC_VER="1.5.0"
+VGL_VER="${VPS_VGL_VER:-3.1.5}"
 WM_FIX_VER=3         # tăng số này để ép áp lại cấu hình XFCE thuần + nút cửa sổ
 
 mkdir -p "$ROOT" "$HOME_DIR" "$RUN" "$LOG" "$ROOT/bin"
@@ -77,8 +80,8 @@ APT_PKGS=(
   xfce4-taskmanager tumbler mousepad
 )
 
-# Gói tùy chọn (vncconfig để đổi FPS lúc chạy) - thiếu cũng không sao
-OPT_PKGS=(tigervnc-tools tigervnc-common)
+# Gói tùy chọn: vncconfig (đổi FPS) và âm thanh - thiếu thì desktop vẫn chạy
+OPT_PKGS=(tigervnc-tools tigervnc-common pulseaudio pulseaudio-utils libopus0 pavucontrol)
 
 apt_do() { $SUDO env DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
 
@@ -245,7 +248,7 @@ write_assets() {
   cat > "$ROOT/server.py" <<'PY_EOF'
 #!/usr/bin/env python3
 """Web server: noVNC tĩnh (gzip+ETag) + WebSocket->TigerVNC + clipboard + điều khiển desktop."""
-import asyncio, base64, gzip, hashlib, os, re, socket, subprocess, sys, time
+import array, asyncio, base64, ctypes, gzip, hashlib, json, os, re, shutil, socket, subprocess, sys, time
 from collections import deque
 import aiohttp
 from aiohttp import web, WSMsgType
@@ -479,7 +482,9 @@ APPS = {
     "monitor": ["xfce4-terminal", "-e", "htop"],
     "taskmgr": ["xfce4-taskmanager"],
     "settings": ["xfce4-settings-manager"],
+    "mixer": ["pavucontrol"],
 }
+GPURUN = os.environ.get("VPS_GPURUN", "")
 
 
 async def api_launch(request):
@@ -488,6 +493,10 @@ async def api_launch(request):
         cmd = APPS[j.get("app")]
     except Exception:
         return web.json_response({"ok": False}, status=400)
+    if not shutil.which(cmd[0]):
+        return web.json_response({"ok": False})
+    if GPURUN and cmd[0] != CHROME:                 # wrapper Chrome đã tự gọi gpurun
+        cmd = [GPURUN] + cmd
     return web.json_response({"ok": await asyncio.to_thread(spawn, cmd)})
 
 
@@ -495,7 +504,7 @@ def restart_session():
     for p in ("xfce4-panel", "xfwm4", "xfdesktop", "xfce4-session"):
         run(["pkill", "-f", p], timeout=3)
     time.sleep(1.5)
-    spawn(["startxfce4"])
+    spawn([os.environ.get("VPS_DESKTOP", "startxfce4")])
     time.sleep(3)
     km["ok"] = 0.0
 
@@ -601,6 +610,182 @@ async def api_set(request):
         async with cond:
             state["hash"] = h
     return web.json_response({"ok": True})
+
+
+# ----------------------------------------------------------------- âm thanh hai chiều (PulseAudio <-> trình duyệt)
+# Loa : parec (monitor của sink vps_speaker) -> Opus 48 kHz stereo (hoặc PCM 24 kHz mono) -> WebSocket
+# Micro: WebSocket PCM 16 kHz mono -> pacat -> sink vps_mic_sink -> source "vps_mic" cho ứng dụng desktop
+AU_RATE, AU_FRAME = 48000, 960                 # 20 ms
+AU_BYTES = AU_FRAME * 2 * 2
+au_clients = {}                                # asyncio.Queue -> codec
+au_task = None
+mic_lock = None
+
+
+class Opus:
+    """Bộ mã hóa tối giản gọi thẳng libopus qua ctypes."""
+
+    def __init__(self, bitrate=96000):
+        self.lib = lib = ctypes.CDLL("libopus.so.0")
+        lib.opus_encoder_create.restype = ctypes.c_void_p
+        lib.opus_encoder_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+        lib.opus_encode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int32]
+        lib.opus_encoder_destroy.argtypes = [ctypes.c_void_p]
+        err = ctypes.c_int(0)
+        self.enc = lib.opus_encoder_create(AU_RATE, 2, 2049, ctypes.byref(err))       # 2049 = APPLICATION_AUDIO
+        if err.value != 0 or not self.enc:
+            raise OSError("opus_encoder_create: %d" % err.value)
+        # hàm biến tham số: chỉ khai báo kiểu cho đối tượng, 4002 = OPUS_SET_BITRATE
+        lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), ctypes.c_int(4002), ctypes.c_int(bitrate))
+        self.out = ctypes.create_string_buffer(4000)
+
+    def encode(self, pcm):
+        n = self.lib.opus_encode(self.enc, pcm, AU_FRAME, self.out, len(self.out))
+        return self.out.raw[:n] if n > 0 else None
+
+    def close(self):
+        if self.enc:
+            self.lib.opus_encoder_destroy(self.enc)
+            self.enc = None
+
+
+def has_opus():
+    try:
+        Opus().close()
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+def pcm_low(pcm):
+    """s16le 48 kHz stereo -> s16le 24 kHz mono (dự phòng khi trình duyệt không giải mã được Opus)."""
+    a = array.array("h", pcm)
+    return array.array("h", [(w + x + y + z) >> 2 for w, x, y, z in zip(a[0::4], a[1::4], a[2::4], a[3::4])]).tobytes()
+
+
+def pulse_ok():
+    return run(["pactl", "info"], timeout=4)[0] == 0
+
+
+def push(q, item):
+    if q.full():                               # máy khách chậm: bỏ khung cũ nhất để không trễ dồn
+        q.get_nowait()
+    q.put_nowait(item)
+
+
+async def audio_capture():
+    """Một tiến trình parec dùng chung cho mọi máy khách; tự dừng khi không còn ai nghe."""
+    proc, enc = None, None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "parec", "--raw", "--format=s16le", "--rate=48000", "--channels=2", "--latency-msec=20",
+            "--device=vps_speaker.monitor", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            env=xenv())
+        enc = Opus() if "opus" in au_clients.values() else None
+        while au_clients:
+            pcm = await proc.stdout.readexactly(AU_BYTES)
+            if not pcm.strip(b"\0"):           # im lặng tuyệt đối: không tốn băng thông
+                continue
+            frames = {}
+            for q, codec in list(au_clients.items()):
+                if codec not in frames:
+                    if codec == "opus":
+                        enc = enc or Opus()
+                        frames[codec] = enc.encode(pcm)
+                    else:
+                        frames[codec] = pcm_low(pcm)
+                if frames[codec]:
+                    push(q, frames[codec])
+    except Exception as e:  # noqa
+        print("audio:", type(e).__name__, e, file=sys.stderr, flush=True)
+    finally:
+        if enc:
+            enc.close()
+        if proc and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        for q in list(au_clients):             # báo các kết nối đóng lại để trình duyệt nối lại
+            push(q, None)
+        au_clients.clear()
+
+
+async def ws_audio_out(request):
+    global au_task
+    ws = web.WebSocketResponse(heartbeat=20, compress=False)
+    await ws.prepare(request)
+    if not await asyncio.to_thread(pulse_ok):
+        await ws.close(code=4001)
+        return ws
+    codec = "opus" if request.query.get("codec") == "opus" and has_opus() else "pcm"
+    await ws.send_str(json.dumps({"codec": codec}))
+    q = asyncio.Queue(maxsize=15)              # tối đa 300 ms chờ gửi
+    au_clients[q] = codec
+    if au_task is None or au_task.done():
+        au_task = asyncio.create_task(audio_capture())
+
+    async def pump():
+        try:
+            while True:
+                d = await q.get()
+                if d is None:
+                    break
+                await ws.send_bytes(d)
+        except Exception:
+            pass
+        await ws.close()
+
+    task = asyncio.create_task(pump())
+    try:
+        async for _ in ws:
+            pass
+    finally:
+        task.cancel()
+        au_clients.pop(q, None)
+    return ws
+
+
+async def ws_audio_in(request):
+    ws = web.WebSocketResponse(heartbeat=20, compress=False, max_msg_size=65536)
+    await ws.prepare(request)
+    if not await asyncio.to_thread(pulse_ok):
+        await ws.close(code=4001)
+        return ws
+    if mic_lock.locked():                      # chỉ nhận một micro cùng lúc
+        await ws.close(code=1013)
+        return ws
+    async with mic_lock:
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "pacat", "--playback", "--raw", "--format=s16le", "--rate=16000", "--channels=1",
+                "--latency-msec=60", "--device=vps_mic_sink", stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=xenv())
+            async for m in ws:
+                if m.type != WSMsgType.BINARY:
+                    continue
+                if proc.returncode is not None:
+                    break
+                if proc.stdin.transport.get_write_buffer_size() < 16000:   # quá 0,5 giây thì bỏ bớt
+                    proc.stdin.write(m.data)
+        except Exception as e:  # noqa
+            print("mic:", type(e).__name__, e, file=sys.stderr, flush=True)
+        finally:
+            if proc and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            await ws.close()
+    return ws
+
+
+async def api_system(request):
+    gpu = {}
+    try:
+        with open(os.path.join(os.environ.get("VPS_RUN", "."), "gpu.json"), encoding="utf-8") as f:
+            gpu = json.load(f)
+    except (OSError, ValueError):
+        pass
+    ok = await asyncio.to_thread(pulse_ok)
+    return web.json_response({"gpu": gpu, "audio": {"ok": ok, "opus": has_opus()}}, headers=NOSTORE)
 
 
 # ----------------------------------------------------------------- tiện ích
@@ -804,8 +989,8 @@ async def static(request):
 
 
 async def on_start(app):
-    global cond, xlock
-    cond, xlock = asyncio.Condition(), asyncio.Lock()
+    global cond, xlock, mic_lock
+    cond, xlock, mic_lock = asyncio.Condition(), asyncio.Lock(), asyncio.Lock()
     app["watcher"] = asyncio.create_task(watcher())
     app["keymap"] = asyncio.create_task(keymap_task())
     app["monitor"] = asyncio.create_task(monitor_task())
@@ -815,6 +1000,9 @@ def main():
     app = web.Application(client_max_size=80 * 1024 * 1024, middlewares=[track])
     r = app.router
     r.add_get("/websockify", ws_proxy)
+    r.add_get("/audio/out", ws_audio_out)
+    r.add_get("/audio/in", ws_audio_in)
+    r.add_get("/api/system", api_system)
     r.add_get("/api/ping", api_ping)
     r.add_get("/api/health", api_health)
     r.add_get("/api/keepalive", api_keepalive)
@@ -848,299 +1036,187 @@ PY_EOF
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#111622">
+<meta name="theme-color" content="#151619">
 <title>XFCE Remote Console</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet">
 <link rel="modulepreload" href="./core/rfb.js">
 <style>
-:root{--bg:#080B10;--bar:#111622;--panel:#131926;--card:rgba(15,23,42,.7);--line:#1e293b;--line2:rgba(51,65,85,.8);
- --txt:#e2e8f0;--wht:#fff;--mut:#94a3b8;--mut2:#64748b;--acc:#E95420;--acc2:#d64817;--ok:#34d399;--warn:#fbbf24;--bad:#fb7185;--sky:#38bdf8;
- --fd:'Plus Jakarta Sans',system-ui,-apple-system,sans-serif;--fs:'DM Sans',system-ui,-apple-system,sans-serif;--fm:'JetBrains Mono',ui-monospace,monospace;--bh:48px}
+:root{--accent:#4c8dff;--on-accent:#fff;--bg:#0c0d0f;--surface:21,22,25;--solid:#151619;--raise:#1d1f23;--hover:#26282d;--line:#2c2f35;--line2:#3a3e46;
+ --txt:#e7e8ea;--mut:#969ba5;--ok:#3fbf7f;--warn:#e2a93b;--bad:#e5636b;--alpha:.96;--btn:42px;--ico:19px;
+ --fs:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif;--fm:ui-monospace,"JetBrains Mono",SFMono-Regular,Consolas,monospace;color-scheme:dark}
+:root[data-theme=light]{--bg:#e9eaec;--surface:252,252,253;--solid:#fcfcfd;--raise:#f1f2f4;--hover:#e6e8eb;--line:#dcdee2;--line2:#c3c7ce;
+ --txt:#1b1d21;--mut:#5f6570;--ok:#17855a;--warn:#9a6a08;--bad:#c23a43;color-scheme:light}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--txt);font:13px/1.45 var(--fs)}
-::selection{background:rgba(233,84,32,.3);color:#ffe9de}
-button,input,textarea{font:inherit;color:inherit}button{cursor:pointer}[hidden]{display:none!important}
-svg.i{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
-
-/* ---------- thanh trên cùng ---------- */
-header{position:fixed;top:0;left:0;right:0;height:var(--bh);z-index:30;background:var(--bar);border-bottom:1px solid rgba(30,41,59,.9);
- display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 16px;user-select:none;transition:transform .22s}
-.left{display:flex;align-items:center;gap:10px;min-width:0;flex:1;overflow:hidden;white-space:nowrap}
-.brand{font:600 14px var(--fd);color:#fff;letter-spacing:-.2px}
-.sl{color:#334155}
-.st{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:500}
-.st.ok{color:var(--ok)}.st.warn{color:var(--warn)}.st.bad{color:var(--bad)}
-.st .sp{width:12px;height:12px;border-radius:50%;border:2px solid rgba(251,191,36,.3);border-top-color:var(--warn);animation:sp .8s linear infinite}
-.mono{font:12px var(--fm);color:var(--mut)}
-.lat{font:11px var(--fm);padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
-.lat.ok{color:var(--ok)}.lat.warn{color:var(--warn)}.lat.bad{color:var(--bad)}
-nav{display:flex;align-items:center;gap:6px;flex:none}
-.tb{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border-radius:8px;font-size:12px;font-weight:500;white-space:nowrap;
- background:rgba(15,23,42,.7);border:1px solid var(--line);color:var(--txt);transition:.15s}
-.tb:hover{background:#1e293b;border-color:#334155}
-.tb.on{background:rgba(233,84,32,.15);border-color:rgba(233,84,32,.7);color:#fff}
-.tb.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}.tb.pri:hover{background:var(--acc2)}
-.tb .a{color:var(--acc)}.tb .g{color:var(--ok)}.tb .s{color:var(--sky)}
-#stage{position:fixed;left:0;right:0;bottom:0;top:var(--bh);background:#000}
-body.fs header{transform:translateY(-100%);box-shadow:0 12px 40px rgba(0,0,0,.6)}
-body.fs.bar header{transform:none}
-body.fs #stage{top:0}
-body.fs .hide-fs{display:none}
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:var(--txt);font:13px/1.45 var(--fs)}
+button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}[hidden]{display:none!important}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none}
+#stage{position:fixed;inset:0;background:#000}
 #stage>div{background:#000!important}
 
-/* ---------- bảng thả xuống ---------- */
-#scrim{position:fixed;inset:0;z-index:40;display:none}
-#scrim.on{display:block;background:rgba(0,0,0,.28)}
-.panel{position:fixed;top:calc(var(--bh) + 8px);right:16px;z-index:50;width:430px;max-width:calc(100vw - 24px);max-height:calc(100vh - 72px);overflow:auto;
- background:var(--panel);border:1px solid var(--line2);border-radius:12px;box-shadow:0 25px 60px rgba(0,0,0,.6);padding:16px;display:none}
-.panel.on{display:block;animation:pop .16s ease-out}
-body.fs .panel{top:calc(var(--bh) + 8px)}
-@keyframes pop{from{opacity:0;transform:translateY(-6px)}}
-.ph{display:flex;align-items:center;justify-content:space-between;padding-bottom:12px;margin-bottom:12px;border-bottom:1px solid var(--line)}
-.ph h2{margin:0;display:flex;align-items:center;gap:8px;font:600 14px var(--fd);color:#fff}
-.ph h2 svg{color:var(--acc);width:16px;height:16px}
-.lnk{background:none;border:0;color:var(--mut);font-size:12px;padding:2px 4px}.lnk:hover{color:#fff}
-.lab{display:block;margin:0 0 6px;color:var(--mut);font-size:12px;font-weight:500}
-.blk{margin-bottom:14px}.blk:last-child{margin-bottom:0}
-.opt{display:flex;width:100%;text-align:left;gap:10px;align-items:flex-start;padding:9px 11px;margin-bottom:6px;border-radius:9px;
- background:var(--card);border:1px solid var(--line);transition:.15s}
-.opt:hover{border-color:#334155}
-.opt.on{border-color:rgba(233,84,32,.75);background:rgba(233,84,32,.1)}
-.opt .r{flex:none;width:14px;height:14px;margin-top:2px;border-radius:50%;border:2px solid #475569}
-.opt.on .r{border-color:var(--acc);background:radial-gradient(var(--acc) 40%,transparent 45%)}
-.opt b{display:block;font-size:12.5px;font-weight:600;color:#fff}.opt small{color:var(--mut);font-size:11.5px;display:block}
+/* ---------- thanh công cụ (dock) ---------- */
+#dock{position:fixed;z-index:50;display:flex;gap:2px;padding:6px;background:rgba(var(--surface),var(--alpha));border:1px solid var(--line);border-radius:14px;
+ box-shadow:0 8px 28px rgba(0,0,0,.35);user-select:none;scrollbar-width:none;overflow:auto;transition:transform .22s cubic-bezier(.2,.8,.2,1),opacity .18s,visibility .22s}
+#dock::-webkit-scrollbar{display:none}
+#dock{visibility:hidden;opacity:0}
+body.dock-open[data-side] #dock{visibility:visible;opacity:1;transform:none}
+body[data-side=right] #dock,body[data-side=left] #dock{flex-direction:column;top:50%;translate:0 -50%;max-height:calc(100% - 16px)}
+body[data-side=top] #dock,body[data-side=bottom] #dock{flex-direction:row;left:50%;translate:-50% 0;max-width:calc(100% - 16px)}
+body[data-side=right] #dock{right:10px;transform:translateX(calc(100% + 16px))}
+body[data-side=left] #dock{left:10px;transform:translateX(calc(-100% - 16px))}
+body[data-side=top] #dock{top:10px;transform:translateY(calc(-100% - 16px))}
+body[data-side=bottom] #dock{bottom:10px;transform:translateY(calc(100% + 16px))}
+body[data-style=edge][data-side=right] #dock{right:0;top:0;translate:none;height:100%;max-height:none;border-radius:0;border-width:0 0 0 1px;justify-content:safe center}
+body[data-style=edge][data-side=left] #dock{left:0;top:0;translate:none;height:100%;max-height:none;border-radius:0;border-width:0 1px 0 0;justify-content:safe center}
+body[data-style=edge][data-side=top] #dock{top:0;left:0;translate:none;width:100%;max-width:none;border-radius:0;border-width:0 0 1px;justify-content:safe center}
+body[data-style=edge][data-side=bottom] #dock{bottom:0;left:0;translate:none;width:100%;max-width:none;border-radius:0;border-width:1px 0 0;justify-content:safe center}
+.db{flex:none;position:relative;min-width:var(--btn);height:var(--btn);padding:0 4px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+ border:0;border-radius:9px;background:transparent;color:var(--mut);transition:background .12s,color .12s}
+.db svg.i{width:var(--ico);height:var(--ico)}
+.db span{display:none;font-size:10px;line-height:1.1;white-space:nowrap}
+body.labels .db{min-width:calc(var(--btn) + 18px);height:calc(var(--btn) + 8px)}
+body.labels .db span{display:block}
+.db:hover{background:var(--hover);color:var(--txt)}
+.db.on{background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent)}
+.sep{flex:none;align-self:stretch;background:var(--line)}
+body[data-side=right] .sep,body[data-side=left] .sep{height:1px;margin:4px 6px}
+body[data-side=top] .sep,body[data-side=bottom] .sep{width:1px;margin:6px 4px}
+#dockTools{display:contents}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--warn)}
+.ok .dot,.dot.ok{background:var(--ok)}.bad .dot,.dot.bad{background:var(--bad)}
+#bStat b{font:600 10px var(--fm);color:var(--mut)}
+
+/* ---------- tay kéo ---------- */
+#handle{position:fixed;z-index:49;display:flex;align-items:center;justify-content:center;gap:4px;padding:0;border:1px solid var(--line2);background:rgba(var(--surface),.9);color:var(--mut);
+ opacity:var(--hop,.75);touch-action:none;transition:opacity .15s}
+#handle:hover{opacity:1;color:var(--txt)}
+body.dock-open #handle{display:none}
+body[data-side=right] #handle,body[data-side=left] #handle{width:16px;height:64px;flex-direction:column;top:calc(var(--pos,.5)*(100% - 64px))}
+body[data-side=top] #handle,body[data-side=bottom] #handle{height:16px;width:64px;left:calc(var(--pos,.5)*(100% - 64px))}
+body[data-side=right] #handle{right:0;border-right:0;border-radius:8px 0 0 8px}
+body[data-side=left] #handle{left:0;border-left:0;border-radius:0 8px 8px 0}
+body[data-side=top] #handle{top:0;border-top:0;border-radius:0 0 8px 8px}
+body[data-side=bottom] #handle{bottom:0;border-bottom:0;border-radius:8px 8px 0 0}
+#handle .dot{width:5px;height:5px}
+#handle svg.i{width:12px;height:12px}
+body[data-side=left] #handle svg.i{transform:rotate(180deg)}
+body[data-side=top] #handle svg.i{transform:rotate(-90deg)}
+body[data-side=bottom] #handle svg.i{transform:rotate(90deg)}
+
+/* ---------- bảng cài đặt ---------- */
+#drawer{position:fixed;z-index:45;width:372px;max-width:calc(100% - 24px);max-height:calc(100% - 20px);display:flex;flex-direction:column;
+ background:rgba(var(--surface),var(--alpha));border:1px solid var(--line);border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.42);
+ visibility:hidden;opacity:0;transition:opacity .16s,transform .2s cubic-bezier(.2,.8,.2,1),visibility .2s}
+#drawer.on{visibility:visible;opacity:1;transform:none}
+body[data-side=right] #drawer{right:calc(var(--dw,56px) + 8px);top:50%;translate:0 -50%;transform:translateX(12px)}
+body[data-side=left] #drawer{left:calc(var(--dw,56px) + 8px);top:50%;translate:0 -50%;transform:translateX(-12px)}
+body[data-side=top] #drawer{top:calc(var(--dh,56px) + 8px);left:50%;translate:-50% 0;max-height:calc(100% - var(--dh,56px) - 18px);transform:translateY(-12px)}
+body[data-side=bottom] #drawer{bottom:calc(var(--dh,56px) + 8px);left:50%;translate:-50% 0;max-height:calc(100% - var(--dh,56px) - 18px);transform:translateY(12px)}
+body[data-side] #drawer.on{transform:none}
+.ph{display:flex;align-items:center;justify-content:space-between;padding:12px 12px 12px 16px;border-bottom:1px solid var(--line)}
+.ph h2{margin:0;font-size:14px;font-weight:600}
+.x{width:28px;height:28px;display:grid;place-items:center;border:0;border-radius:7px;background:transparent;color:var(--mut)}.x:hover{background:var(--hover);color:var(--txt)}
+.body{overflow:auto;overscroll-behavior:contain;padding:4px 16px 16px;scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+.pf{display:flex;gap:12px;justify-content:space-between;padding:9px 16px;border-top:1px solid var(--line);color:var(--mut);font-size:11.5px}
+.pf .st{display:flex;align-items:center;gap:7px;min-width:0}
+.mono{font:11.5px var(--fm);color:var(--mut)}
+.lat.ok{color:var(--ok)}.lat.warn{color:var(--warn)}.lat.bad{color:var(--bad)}
+.panel{display:none}.panel.on{display:block}
+.blk{padding:14px 0;border-bottom:1px solid var(--line)}.blk:last-child{border-bottom:0;padding-bottom:0}
+.lab{display:block;margin:0 0 8px;font-size:12px;font-weight:600}
+.lab em{font-style:normal;font-weight:400;color:var(--mut);margin-left:6px}
+.hint{margin-top:7px;font-size:11.5px;color:var(--mut)}.hint.bad{color:var(--bad)}.hint.ok{color:var(--ok)}
+.opt{display:flex;width:100%;text-align:left;gap:10px;align-items:flex-start;padding:8px 10px;border:1px solid transparent;border-radius:9px;background:transparent}
+.opt:hover{background:var(--raise)}
+.opt.on{background:var(--raise);border-color:var(--line2)}
+.opt .r{flex:none;width:14px;height:14px;margin-top:2px;border-radius:50%;border:1.5px solid var(--line2)}
+.opt.on .r{border:4px solid var(--accent);background:#fff}
+.opt b{display:block;font-size:12.5px;font-weight:550}.opt small{display:block;color:var(--mut);font-size:11.5px}
 .grid{display:grid;gap:6px}.g2{grid-template-columns:1fr 1fr}.g3{grid-template-columns:repeat(3,1fr)}
-.chip{padding:8px 6px;border-radius:9px;background:var(--card);border:1px solid var(--line);text-align:center;transition:.15s;font-size:12px}
-.chip:hover{border-color:#334155;background:#1e293b}
-.chip.on{border-color:rgba(233,84,32,.75);background:rgba(233,84,32,.12);color:#fff}
-.chip b{display:block;font:500 12px var(--fm)}.chip small{display:block;color:var(--mut);font-size:10.5px}
-.chip.app{padding:11px 6px;display:flex;flex-direction:column;align-items:center;gap:5px}.chip.app .e{font-size:20px;line-height:1}
+.chip{min-width:0;padding:8px 6px;border-radius:9px;background:var(--raise);border:1px solid var(--line);text-align:center;font-size:12px;transition:border-color .12s,background .12s}
+.chip:hover{background:var(--hover)}
+.chip.on{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent)}
+.chip b{display:block;font:550 12px var(--fm)}.chip small{display:block;color:var(--mut);font-size:10.5px}
+.chip.app{display:flex;flex-direction:column;align-items:center;gap:7px;padding:12px 6px}.chip.app svg.i{width:20px;height:20px}
 .row{display:flex;gap:8px;align-items:center}
-.inp{width:100%;padding:7px 9px;border-radius:8px;background:rgba(2,6,23,.6);border:1px solid var(--line);color:#fff;font:12.5px var(--fm);outline:none}
-.inp:focus{border-color:var(--acc)}
-textarea.inp{resize:vertical;min-height:64px;font-family:var(--fs)}
-.btn{padding:7px 12px;border-radius:8px;border:1px solid var(--line);background:#1e293b;color:var(--txt);font-size:12px;font-weight:600;transition:.15s;white-space:nowrap}
-.btn:hover{background:#334155}.btn.pri{background:var(--acc);border-color:var(--acc);color:#fff}.btn.pri:hover{background:var(--acc2)}
+.inp{width:100%;min-width:0;padding:7px 9px;border-radius:8px;background:var(--solid);border:1px solid var(--line);outline:none;font-size:12.5px}
+.inp:focus{border-color:var(--accent)}
+textarea.inp{resize:vertical;min-height:64px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:7px 12px;border-radius:8px;border:1px solid var(--line);background:var(--raise);font-size:12px;font-weight:550;white-space:nowrap}
+.btn:hover{background:var(--hover)}.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.btn.pri:hover{filter:brightness(1.08)}
 .btn.w{width:100%}.btn.bad{color:var(--bad)}
-.tog{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:9px;background:var(--card);border:1px solid var(--line);margin-bottom:6px}
-.tog b{display:block;font-size:12.5px;color:#fff}.tog small{color:var(--mut);font-size:11.5px}
-.sw{flex:none;width:38px;height:22px;border-radius:99px;border:0;background:#334155;position:relative;transition:.2s;padding:0}
-.sw:after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:.2s}
-.sw.on{background:var(--acc)}.sw.on:after{transform:translateX(16px)}
-.note{padding:8px 10px;border-radius:9px;font-size:11.5px;line-height:1.4;margin-bottom:10px;background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.3);color:#fde68a}
-.note.ok{background:rgba(52,211,153,.08);border-color:rgba(52,211,153,.3);color:#a7f3d0}
-.prev{max-height:110px;overflow:auto;padding:9px;border-radius:9px;background:rgba(2,6,23,.6);border:1px solid var(--line);font:12px var(--fm);white-space:pre-wrap;word-break:break-all;color:var(--txt)}
-.prev img{max-width:100%;max-height:100px;display:block;border-radius:6px}
-.kmods{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
-.kmods .chip{font:600 12px var(--fm);padding:9px 4px}
-kbd{padding:1px 6px;border-radius:5px;border:1px solid #334155;background:#1e293b;font:11px var(--fm)}
-.stat{display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:11.5px;color:var(--mut)}.stat span b{color:var(--txt);font-weight:500}
-
-/* ---------- màn hình chờ ---------- */
-#splash{position:fixed;inset:0;z-index:80;display:grid;place-items:center;transition:opacity .4s,visibility .4s;
- background:radial-gradient(1000px 640px at 15% 10%,#1c2540 0,transparent 60%),radial-gradient(900px 600px at 90% 95%,#3a1b12 0,transparent 55%),var(--bg)}
-#splash.hide{opacity:0;visibility:hidden;pointer-events:none}
-.card{width:min(400px,90vw);padding:28px;border-radius:16px;background:var(--panel);border:1px solid var(--line2);text-align:center;box-shadow:0 30px 80px rgba(0,0,0,.6)}
-.logo{width:52px;height:52px;margin:0 auto 12px;border-radius:50%;display:grid;place-items:center;background:var(--acc);box-shadow:0 8px 28px rgba(233,84,32,.4)}
-.logo svg{width:26px;height:26px;stroke:#fff;fill:none;stroke-width:2}
-.card h1{margin:0 0 4px;font:700 19px var(--fd);color:#fff}.card p{margin:0 0 16px;color:var(--mut)}
-.steps{list-style:none;margin:0 0 16px;padding:0;text-align:left;display:grid;gap:6px}
-.steps li{display:flex;align-items:center;gap:10px;padding:8px 11px;border-radius:9px;background:var(--card);border:1px solid var(--line);color:var(--mut)}
-.steps li i{width:9px;height:9px;border-radius:50%;background:#334155;flex:none}
-.steps li.run{color:var(--txt)}.steps li.run i{background:var(--warn);animation:pl 1s infinite}
-.steps li.done{color:var(--txt)}.steps li.done i{background:var(--ok)}.steps li.err i{background:var(--bad)}
-@keyframes pl{50%{opacity:.3}}@keyframes sp{to{transform:rotate(360deg)}}
-.spin{width:24px;height:24px;margin:0 auto;border-radius:50%;border:3px solid #1e293b;border-top-color:var(--acc);animation:sp .9s linear infinite}
-#err{margin-top:8px;padding:12px;border-radius:10px;background:rgba(251,113,133,.08);border:1px solid rgba(251,113,133,.35);text-align:left}
-#err b{display:block;color:var(--bad);margin-bottom:3px}#err span{display:block;color:var(--mut);margin-bottom:10px}
-#recon{position:fixed;top:calc(var(--bh) + 10px);left:50%;transform:translateX(-50%);z-index:35;padding:6px 14px;border-radius:99px;background:var(--panel);border:1px solid rgba(251,191,36,.5);color:var(--warn);font-size:12px;display:flex;gap:8px;align-items:center}
-body.fs #recon{top:10px}
-#toast{position:fixed;left:50%;bottom:22px;z-index:90;max-width:90vw;padding:8px 16px;border-radius:99px;background:var(--panel);border:1px solid var(--line2);
- opacity:0;transform:translate(-50%,10px);transition:.22s;pointer-events:none;font-size:12.5px;color:#fff}
-#toast.show{opacity:1;transform:translate(-50%,0)}
-#sink{position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;border:0;padding:0;resize:none;z-index:-1}
-#fsbtn{position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:29;width:60px;height:6px;border-radius:0 0 6px 6px;background:rgba(233,84,32,.55);display:none}
-body.fs #fsbtn{display:block}body.fs.bar #fsbtn{display:none}
-
-/* ---------- làm đẹp bảng cài đặt ---------- */
-.panel{width:460px;padding:18px;border-radius:18px;background:linear-gradient(180deg,rgba(25,32,50,.97),rgba(14,19,32,.97));
- -webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border:1px solid rgba(71,85,105,.55);
- box-shadow:0 30px 80px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.05);scrollbar-width:thin;scrollbar-color:#334155 transparent}
-.panel::-webkit-scrollbar{width:8px}.panel::-webkit-scrollbar-thumb{background:#334155;border-radius:99px}
-.ph{padding-bottom:14px;margin-bottom:14px}
-.ph h2{gap:10px;font-size:15px}
-.ph h2 svg{width:30px;height:30px;padding:7px;border-radius:9px;background:linear-gradient(135deg,rgba(233,84,32,.28),rgba(233,84,32,.08));
- border:1px solid rgba(233,84,32,.35);color:#ff8a5c}
-.lnk{padding:5px 10px;border-radius:8px;border:1px solid var(--line);background:rgba(15,23,42,.6)}.lnk:hover{background:#1e293b}
-.panel .blk{padding:13px;border-radius:14px;background:rgba(2,6,23,.38);border:1px solid rgba(51,65,85,.5);margin-bottom:12px}
-.panel .blk:last-child{margin-bottom:0}
-.lab{margin:0 0 10px;font:600 10.5px var(--fd);letter-spacing:.08em;text-transform:uppercase;color:#8da2c0}
-.lab em{font-style:normal;margin-left:8px;padding:1px 7px;border-radius:99px;background:rgba(233,84,32,.16);color:#ffa27d;letter-spacing:0;text-transform:none;font-weight:600}
-.opt,.tog,.chip{transition:border-color .15s,background .15s,box-shadow .15s,transform .1s}
-.opt:hover,.chip:hover{border-color:#475569}.chip:active,.opt:active,.seg button:active{transform:scale(.98)}
-.opt.on,.chip.on{box-shadow:0 0 0 1px rgba(233,84,32,.45) inset,0 6px 18px rgba(233,84,32,.12)}
-.panel .tog{background:rgba(15,23,42,.55)}
-.hint{margin-top:8px;font-size:11.5px;line-height:1.45;color:var(--mut)}.hint.bad{color:#fda4af}.hint.ok{color:#86efac}
-.seg{display:flex;gap:3px;padding:3px;border-radius:12px;background:rgba(2,6,23,.7);border:1px solid var(--line)}
-.seg button{flex:1;min-width:0;padding:8px 4px;border:0;border-radius:9px;background:transparent;color:var(--mut);font:600 12.5px var(--fm);transition:.15s;text-align:center;line-height:1.15}
-.seg button:hover{color:#fff;background:rgba(51,65,85,.35)}
-.seg button.on{background:linear-gradient(180deg,#f06a37,var(--acc2));color:#fff;box-shadow:0 5px 16px rgba(233,84,32,.38)}
-.seg button small{display:block;margin-top:2px;font:500 9.5px var(--fs);opacity:.75}
+.tog{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:7px 0}
+.tog b{display:block;font-size:12.5px;font-weight:550}.tog small{display:block;color:var(--mut);font-size:11.5px}
+.sw{flex:none;width:36px;height:20px;border-radius:99px;border:0;background:var(--line2);position:relative;padding:0;transition:background .15s}
+.sw:after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.35);transition:transform .15s}
+.sw.on{background:var(--accent)}.sw.on:after{transform:translateX(16px)}
+.seg{display:flex;gap:2px;padding:3px;border-radius:10px;background:var(--solid);border:1px solid var(--line)}
+.seg button{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:6px 4px;border:0;border-radius:7px;background:transparent;color:var(--mut);font-size:12px;font-weight:550;line-height:1.2}
+.seg button:hover{color:var(--txt)}
+.seg button.on{background:var(--hover);color:var(--txt);box-shadow:0 0 0 1px var(--line2) inset}
+.seg small{font-size:10px;font-weight:400;opacity:.75}
 .rng-row{display:flex;align-items:center;gap:12px}
-input.rng{-webkit-appearance:none;appearance:none;flex:1;height:6px;border-radius:99px;outline:none;cursor:pointer;
- background:linear-gradient(90deg,var(--acc) var(--p,50%),#243049 var(--p,50%))}
-input.rng::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#fff;border:4px solid var(--acc);box-shadow:0 3px 10px rgba(0,0,0,.55)}
-input.rng::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#fff;border:4px solid var(--acc);box-shadow:0 3px 10px rgba(0,0,0,.55)}
-.rng-val{min-width:30px;padding:4px 7px;text-align:center;border-radius:8px;background:#1e293b;border:1px solid var(--line);font:600 12.5px var(--fm);color:#fff}
-.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px}
-.tile{padding:11px 6px;border-radius:13px;text-align:center;background:linear-gradient(180deg,rgba(30,41,59,.6),rgba(15,23,42,.6));border:1px solid var(--line)}
-.tile b{display:block;font:700 17px var(--fd);color:#fff;white-space:nowrap}
-.tile span{display:block;margin-top:2px;font-size:10px;letter-spacing:.07em;text-transform:uppercase;color:var(--mut)}
+input.rng{-webkit-appearance:none;appearance:none;flex:1;min-width:0;height:4px;border-radius:99px;outline-offset:6px;cursor:pointer;background:linear-gradient(90deg,var(--accent) var(--p,50%),var(--line2) var(--p,50%))}
+input.rng::-webkit-slider-thumb{-webkit-appearance:none;width:15px;height:15px;border-radius:50%;background:#fff;border:0;box-shadow:0 1px 4px rgba(0,0,0,.5)}
+input.rng::-moz-range-thumb{width:15px;height:15px;border-radius:50%;background:#fff;border:0;box-shadow:0 1px 4px rgba(0,0,0,.5)}
+.rng-val{min-width:44px;text-align:right;font:550 12px var(--fm)}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);margin-top:12px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.tile{padding:9px 6px;text-align:center;border-left:1px solid var(--line)}.tile:first-child{border-left:0}
+.tile b{display:block;font:600 14px var(--fm);white-space:nowrap}.tile span{display:block;font-size:10.5px;color:var(--mut)}
 .tile.ok b{color:var(--ok)}.tile.warn b{color:var(--warn)}.tile.bad b{color:var(--bad)}
+.note{padding:9px 11px;border-radius:9px;font-size:11.5px;border:1px solid color-mix(in srgb,var(--warn) 45%,transparent);background:color-mix(in srgb,var(--warn) 10%,transparent);margin-top:10px}
+.prev{max-height:110px;overflow:auto;padding:9px;border-radius:8px;background:var(--solid);border:1px solid var(--line);font:11.5px var(--fm);white-space:pre-wrap;word-break:break-all}
+.prev img{max-width:100%;max-height:92px;display:block;border-radius:5px}
+.kmods{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.stat{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px;font-size:11.5px;color:var(--mut)}.stat span b{color:var(--txt);font-weight:550}
+.kv{display:grid;grid-template-columns:96px 1fr;gap:5px 10px;margin:0;font-size:12px}.kv dt{color:var(--mut)}.kv dd{margin:0;overflow-wrap:anywhere}
+.meter{height:5px;border-radius:99px;background:var(--line);overflow:hidden;margin-top:8px}.meter i{display:block;height:100%;width:0;background:var(--ok);transition:width .08s}
+.sws{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.swatch{width:24px;height:24px;border-radius:50%;border:2px solid var(--solid);padding:0}.swatch.on{box-shadow:0 0 0 2px var(--txt)}
+input[type=color]{width:34px;height:26px;padding:0;border:1px solid var(--line);border-radius:6px;background:none;cursor:pointer}
+.tl{display:flex;align-items:center;gap:8px;padding:4px 0}.tl>svg{color:var(--mut)}.tl b{flex:1;font-weight:500;font-size:12.5px}
+.tl .x{width:24px;height:24px}.tl .x:disabled{opacity:.25;cursor:default}
+.xpill{flex:none;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:600;color:var(--mut);border:1px solid var(--line)}
+.xpill.ok,.xpill.warn,.xpill.bad{border-color:currentColor}.xpill.ok{color:var(--ok)}.xpill.warn{color:var(--warn)}.xpill.bad{color:var(--bad)}
+.xrow{display:flex;align-items:center;gap:8px;padding:5px 0;font-size:11.5px}
+.xrow .d{flex:none;width:7px;height:7px;border-radius:50%;background:var(--mut)}.xrow.ok .d{background:var(--ok)}.xrow.warn .d{background:var(--warn)}.xrow.bad .d{background:var(--bad)}
+.xrow code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:11.5px var(--fm)}
+.xrow .ms{flex:none;color:var(--mut);font:11px var(--fm)}.xrow.bad .ms{color:var(--bad)}
+.xcp{flex:none;display:grid;place-items:center;width:24px;height:24px;border-radius:6px;background:transparent;border:1px solid var(--line);color:var(--mut)}.xcp:hover{color:var(--txt);border-color:var(--accent)}.xcp svg.i{width:12px;height:12px}
 
-/* ---------- ping giữ hoạt động từ bên ngoài ---------- */
-.xpill{flex:none;padding:3px 10px;border-radius:99px;font:600 11px var(--fd);background:rgba(148,163,184,.08);color:var(--mut);border:1px solid var(--line)}
-.xpill.ok,.xpill.warn,.xpill.bad{border-color:currentColor}
-.xpill.ok{color:var(--ok)}.xpill.warn{color:var(--warn)}.xpill.bad{color:var(--bad)}
-.xrow{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:9px;margin-bottom:5px;background:rgba(15,23,42,.55);border:1px solid var(--line);font-size:11.5px}
-.xrow .d{flex:none;width:8px;height:8px;border-radius:50%;background:#64748b}
-.xrow.ok .d{background:var(--ok)}.xrow.warn .d{background:var(--warn)}.xrow.bad .d{background:var(--bad)}
-.xrow code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 11.5px var(--fm);color:var(--txt)}
-.xrow .ms{flex:none;color:var(--mut);font:11px var(--fm)}
-.xrow.bad .ms{color:var(--bad)}
-.xcp{flex:none;padding:3px 8px;border-radius:7px;font-size:11px;cursor:pointer;background:#1e293b;color:var(--txt);border:1px solid var(--line)}
-.xcp:hover{border-color:var(--acc)}
-
+/* ---------- màn hình chờ & thông báo ---------- */
+#splash{position:fixed;inset:0;z-index:80;display:grid;place-items:center;background:var(--bg);transition:opacity .35s,visibility .35s}
+#splash.hide{opacity:0;visibility:hidden;pointer-events:none}
+.card{width:min(360px,90vw);padding:26px;border-radius:16px;background:var(--solid);border:1px solid var(--line)}
+.card h1{margin:0 0 2px;font-size:18px;font-weight:600}.card p{margin:0 0 18px;color:var(--mut)}
+.steps{list-style:none;margin:0 0 18px;padding:0;display:grid;gap:11px}
+.steps li{display:flex;align-items:center;gap:10px;color:var(--mut)}.steps li i{width:8px;height:8px;border-radius:50%;background:var(--line2)}
+.steps li.run{color:var(--txt)}.steps li.run i{background:var(--accent);animation:pl 1s infinite}.steps li.done{color:var(--txt)}.steps li.done i{background:var(--ok)}.steps li.err i{background:var(--bad)}
+@keyframes pl{50%{opacity:.3}}@keyframes sp{to{transform:rotate(360deg)}}
+.spin{width:20px;height:20px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--accent);animation:sp .8s linear infinite}
+#err b{display:block;color:var(--bad)}#err span{display:block;color:var(--mut);margin-bottom:12px}
+#recon{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:60;display:flex;gap:9px;align-items:center;padding:7px 14px;border-radius:99px;background:var(--solid);border:1px solid var(--line2);font-size:12px;white-space:nowrap}
+#recon .spin{width:12px;height:12px}
+#toast{position:fixed;left:50%;bottom:24px;z-index:90;max-width:90vw;padding:8px 15px;border-radius:9px;background:var(--solid);border:1px solid var(--line2);box-shadow:0 8px 24px rgba(0,0,0,.35);opacity:0;transform:translate(-50%,8px);transition:.2s;pointer-events:none;font-size:12.5px}
+#toast.show{opacity:1;transform:translate(-50%,0)}
+#tip{position:fixed;z-index:70;padding:4px 9px;border-radius:6px;background:var(--solid);border:1px solid var(--line2);font-size:11.5px;white-space:nowrap;pointer-events:none}
+#sink{position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;border:0;padding:0;resize:none;z-index:-1}
 @media(max-width:700px){
- .brand~.sl,.mono,.hide-m,.tb .t{display:none}
- .tb{padding:7px 9px}
- .panel{left:0;right:0;top:auto;bottom:0;width:100%;max-width:none;max-height:82vh;border-radius:16px 16px 0 0;padding-bottom:max(16px,env(safe-area-inset-bottom))}
- header{padding:0 10px}
+ body[data-side=right] #drawer,body[data-side=left] #drawer{max-width:calc(100% - var(--dw,56px) - 14px)}
+ .g3{grid-template-columns:repeat(2,1fr)}
 }
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation-duration:2s}}
 </style>
 </head>
-<body>
+<body data-side="right">
 <div id="stage"></div>
 <textarea id="sink" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-hidden="true" tabindex="-1"></textarea>
-<div id="fsbtn"></div>
-
-<header>
-  <div class="left">
-    <span class="brand">XFCE Desktop</span><span class="sl">/</span>
-    <div class="st" id="st"><span class="sp"></span><span id="stT">Đang khởi động…</span></div>
-    <span class="mono hide-m" id="resTxt"></span>
-    <span class="lat hide-m" id="lat">— ms</span>
-  </div>
-  <nav>
-    <button class="tb" data-tab="res"><svg class="i a" data-i="monitor"></svg><span class="t">Độ phân giải</span></button>
-    <button class="tb" data-tab="perf"><svg class="i" data-i="gauge" style="color:#fbbf24"></svg><span class="t">Hiệu năng</span></button>
-    <button class="tb" data-tab="clip"><svg class="i g" data-i="clip"></svg><span class="t">Clipboard</span></button>
-    <button class="tb" data-tab="kbd"><svg class="i" data-i="kbd" style="color:#c4b5fd"></svg><span class="t">Bàn phím</span></button>
-    <button class="tb" data-tab="util"><svg class="i" data-i="sliders"></svg><span class="t">Tiện ích</span></button>
-    <button class="tb hide-m" id="bChrome" title="Mở Google Chrome"><svg class="i s" data-i="globe"></svg><span class="t">Chrome</span></button>
-    <button class="tb" id="bRe" title="Kết nối lại"><svg class="i" data-i="refresh"></svg></button>
-    <button class="tb pri" id="bFs" title="Toàn màn hình"><svg class="i" data-i="max"></svg><span class="t">Full Screen</span></button>
-  </nav>
-</header>
-<div id="scrim"></div>
-
-<!-- Độ phân giải -->
-<div class="panel" id="p-res" role="dialog" aria-label="Độ phân giải">
-  <div class="ph"><h2><svg class="i" data-i="monitor"></svg>Độ phân giải &amp; hiển thị</h2><button class="lnk" data-close>Đóng</button></div>
-  <div class="blk"><span class="lab">Chế độ hiển thị</span><div id="scaleOpts"></div></div>
-  <div class="blk"><span class="lab">Độ phân giải có sẵn</span><div class="grid g3" id="presets"></div></div>
-  <div class="blk"><span class="lab">Tùy chỉnh (rộng × cao)</span>
-    <div class="row"><input class="inp" id="cw" inputmode="numeric"><span>×</span><input class="inp" id="ch" inputmode="numeric">
-    <button class="btn pri" id="cApply">Áp dụng</button></div>
-    <div class="mono" style="margin-top:6px" id="vpInfo"></div></div>
-</div>
-
-<!-- Hiệu năng -->
-<div class="panel" id="p-perf" role="dialog" aria-label="Hiệu năng">
-  <div class="ph"><h2><svg class="i" data-i="gauge"></svg>Hiệu năng &amp; độ trễ</h2><button class="lnk" data-close>Đóng</button></div>
-  <div class="tiles">
-    <div class="tile" id="tPing"><b id="pfPing">—</b><span>Ping</span></div>
-    <div class="tile"><b id="pfFpsT">60</b><span>FPS</span></div>
-    <div class="tile"><b id="pfRes">—</b><span>Độ phân giải</span></div>
-  </div>
-  <div class="blk"><span class="lab">Cấu hình nhanh</span><div class="grid g3" id="pfProfiles"></div><div class="hint" id="pfDesc"></div></div>
-  <div class="blk"><span class="lab">Tốc độ khung hình <em>mặc định 60</em></span><div class="seg" id="pfFps"></div><div class="hint" id="pfFpsNote"></div></div>
-  <div class="blk">
-    <span class="lab">Chất lượng ảnh</span>
-    <div class="rng-row"><input class="rng" id="rq" type="range" min="0" max="9" step="1"><span class="rng-val" id="rqv"></span></div>
-    <div class="hint">Cao = nét hơn nhưng nặng hơn. Giảm khi bị giật / lag.</div>
-    <span class="lab" style="margin-top:14px">Mức nén</span>
-    <div class="rng-row"><input class="rng" id="rc" type="range" min="0" max="9" step="1"><span class="rng-val" id="rcv"></span></div>
-    <div class="hint">Cao = ít băng thông hơn nhưng tốn CPU máy chủ hơn.</div>
-  </div>
-  <div class="blk"><span class="lab">Giới hạn độ phân giải</span><div class="seg" id="pfCap"></div><div class="hint" id="pfCapNote"></div></div>
-  <div class="tog"><div><b>Tự giảm chất lượng khi mạng chậm</b><small>Theo ping, tự tăng lại khi mạng ổn · không đổi FPS</small></div><button class="sw" id="swAdapt" role="switch"></button></div>
-  <button class="btn w" id="pfReset" style="margin-top:8px">↺ Về mặc định (60 FPS · Cân bằng)</button>
-</div>
-
-<!-- Clipboard -->
-<div class="panel" id="p-clip" role="dialog" aria-label="Clipboard">
-  <div class="ph"><h2><svg class="i" data-i="clip"></svg>Clipboard (chữ &amp; ảnh)</h2><button class="lnk" data-close>Đóng</button></div>
-  <div class="tog"><div><b>Tự động đồng bộ 2 chiều</b><small id="clipLive"></small></div><button class="sw" id="swClip" role="switch"></button></div>
-  <div class="note" id="clipPerm" hidden>Cấp quyền đọc clipboard để tự gửi chữ/ảnh từ máy bạn lên XFCE khi quay lại tab.
-    <button class="btn" style="margin-top:6px" id="clipGrant">Cấp quyền</button></div>
-  <div class="blk"><span class="lab">Nội dung mới nhất <span id="clipMeta" class="mono"></span></span>
-    <div class="prev" id="clipPrev">Chưa có nội dung.</div>
-    <div class="row" style="margin-top:8px"><button class="btn w" id="clipToLocal">Sao chép về máy bạn</button>
-    <button class="btn w" id="clipFromLocal">Dán từ máy → XFCE</button></div></div>
-  <div class="blk"><span class="lab">Gửi chữ lên XFCE</span><textarea class="inp" id="clipText" placeholder="Nhập hoặc dán văn bản…"></textarea>
-    <div class="row" style="margin-top:8px"><button class="btn pri w" id="clipSend">Gửi lên clipboard XFCE</button>
-    <button class="btn w" id="clipType">Gõ thẳng vào ứng dụng</button></div>
-    <div class="mono" style="margin-top:6px">“Gõ thẳng” nhập từng ký tự (hữu ích khi không dán được).</div></div>
-</div>
-
-<!-- Bàn phím -->
-<div class="panel" id="p-kbd" role="dialog" aria-label="Bàn phím">
-  <div class="ph"><h2><svg class="i" data-i="kbd"></svg>Bàn phím &amp; bộ gõ</h2><button class="lnk" data-close>Đóng</button></div>
-  <div class="blk"><span class="lab">Kiểu gõ tiếng Việt <span class="mono" id="imeState"></span></span><div id="imeOpts"></div></div>
-  <div class="blk"><span class="lab">Phím giữ (bấm trước, rồi gõ/bấm chuột)</span>
-    <div class="kmods" id="mods"><button class="chip" data-m="Ctrl">Ctrl</button><button class="chip" data-m="Alt">Alt</button><button class="chip" data-m="Shift">Shift</button><button class="chip" data-m="Super">Win</button></div></div>
-  <div class="blk"><span class="lab">Phím tắt nhanh</span><div class="grid g3" id="keys"></div></div>
-  <div class="blk grid g2"><button class="btn" id="bSoft">⌨ Bàn phím điện thoại</button><button class="btn" id="bRel">Nhả mọi phím kẹt</button></div>
-</div>
-
-<!-- Tiện ích -->
-<div class="panel" id="p-util" role="dialog" aria-label="Tiện ích">
-  <div class="ph"><h2><svg class="i" data-i="sliders"></svg>Tiện ích</h2><button class="lnk" data-close>Đóng</button></div>
-  <div class="blk"><span class="lab">Mở nhanh ứng dụng</span><div class="grid g3" id="apps"></div></div>
-  <div class="blk">
-    <div class="tog"><div><b>Chỉ xem (khóa điều khiển)</b><small>Chặn chuột &amp; bàn phím gửi lên desktop</small></div><button class="sw" id="swView"></button></div>
-    <div class="tog"><div><b>Ẩn thanh panel XFCE</b><small>Tự ẩn thanh panel của desktop</small></div><button class="sw" id="swPanel"></button></div>
-    <div class="tog"><div><b>Giữ kết nối (chống ngủ)</b><small id="kaDesc">Ping nền + Wake Lock + âm thanh im lặng</small></div><button class="sw" id="swKa"></button></div>
-  </div>
-  <div class="blk"><div class="stat" id="kaStat"></div></div>
-  <div class="blk" id="extBlk">
-    <span class="lab">Ping giữ hoạt động từ bên ngoài <em>qua Cloudflare Tunnel</em></span>
-    <div class="tog"><div><b id="extT">Đang kiểm tra…</b><small id="extS"></small></div><span class="xpill" id="extP">…</span></div>
-    <div class="stat" id="extStat"></div>
-    <span class="lab" style="margin-top:14px">Trạng thái API <em id="extChk"></em></span>
-    <div id="extRows"></div>
-    <div class="hint" id="extHint"></div>
-  </div>
-  <div class="grid g2">
-    <button class="btn" id="bShot">📷 Chụp màn hình</button>
-    <button class="btn" id="bHealth">🔗 Sao chép link health</button>
-    <button class="btn bad" id="bRestart" style="grid-column:span 2">↻ Khởi động lại phiên XFCE</button>
-  </div>
-</div>
-
-<div id="recon" hidden><span class="sp" style="width:12px;height:12px;border-radius:50%;border:2px solid rgba(251,191,36,.3);border-top-color:var(--warn);animation:sp .8s linear infinite"></span>Mất kết nối – đang tự nối lại…</div>
-
-<div id="splash"><div class="card">
-  <div class="logo"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="4" r="1.6"/><circle cx="5" cy="16" r="1.6"/><circle cx="19" cy="16" r="1.6"/></svg></div>
-  <h1>XFCE Desktop</h1><p id="sub">Đang khởi động…</p>
-  <ul class="steps"><li id="s1"><i></i>Tải lõi noVNC</li><li id="s2"><i></i>Kết nối máy chủ</li><li id="s3"><i></i>Vào desktop</li></ul>
-  <div class="spin" id="spin"></div>
-  <div id="err" hidden><b id="errT"></b><span id="errM"></span><button class="btn pri w" id="errRe">Thử lại</button></div>
-</div></div>
-<div id="toast"></div>
+<button id="handle" aria-label="Mở thanh công cụ"><svg class="i" data-i="chevron"></svg><span class="dot"></span></button>
+<nav id="dock" aria-label="Thanh công cụ"><button class="db" id="bStat" data-tab="util" data-tip="Đang khởi động"><i class="dot"></i><b id="statMs">—</b></button><div class="sep"></div><div id="dockTools"></div><div class="sep"></div><button class="db" data-tab="custom" data-tip="Tùy biến giao diện"><svg class="i" data-i="gear"></svg><span>Tùy biến</span></button><button class="db" id="bPin" data-tip="Ghim thanh công cụ"><svg class="i" data-i="pin"></svg><span>Ghim</span></button><button class="db" id="bHide" data-tip="Ẩn thanh công cụ"><svg class="i" data-i="chevron" id=hideIco></svg><span>Ẩn</span></button></nav>
+<aside id="drawer" role="dialog" aria-labelledby="dTitle"><div class="ph"><h2 id="dTitle"></h2><button class="x" id="dClose" aria-label="Đóng"><svg class="i" data-i="close"></svg></button></div><div class="body"><section class="panel" id="p-res"><div class="blk"><span class="lab">Chế độ hiển thị</span><div id="scaleOpts"></div></div><div class="blk"><span class="lab">Độ phân giải có sẵn</span><div class="grid g3" id="presets"></div></div><div class="blk"><span class="lab">Tùy chỉnh (rộng × cao)</span><div class="row"><input class="inp" id="cw" inputmode="numeric" aria-label="Rộng"><span>×</span><input class="inp" id="ch" inputmode="numeric" aria-label="Cao"><button class="btn pri" id="cApply">Áp dụng</button></div><div class="mono hint" id="vpInfo"></div></div></section><section class="panel" id="p-perf"><div class="tiles"><div class="tile" id="tPing"><b id="pfPing">—</b><span>Ping</span></div><div class="tile"><b id="pfFpsT">60</b><span>FPS tối đa</span></div><div class="tile"><b id="pfRes">—</b><span>Độ phân giải</span></div></div><div class="blk"><span class="lab">Cấu hình nhanh</span><div class="grid g3" id="pfProfiles"></div><div class="hint" id="pfDesc"></div></div><div class="blk"><span class="lab">Tốc độ khung hình</span><div class="seg" id="pfFps"></div><div class="hint" id="pfFpsNote"></div></div><div class="blk"><span class="lab">Chất lượng ảnh</span><div class="rng-row"><input class="rng" id="rq" type="range" min="0" max="9" step="1"><span class="rng-val" id="rqv"></span></div><div class="hint">Cao hơn: nét hơn nhưng tốn băng thông.</div></div><div class="blk"><span class="lab">Mức nén</span><div class="rng-row"><input class="rng" id="rc" type="range" min="0" max="9" step="1"><span class="rng-val" id="rcv"></span></div><div class="hint">Cao hơn: ít băng thông nhưng tốn CPU máy chủ.</div></div><div class="blk"><span class="lab">Giới hạn độ phân giải</span><div class="seg" id="pfCap"></div><div class="hint" id="pfCapNote"></div></div><div class="blk"><div class="tog"><div><b>Tự giảm chất lượng khi mạng chậm</b><small id="">Theo ping, không đổi FPS</small></div><button class="sw" id="swAdapt" role="switch" aria-label="Tự giảm chất lượng khi mạng chậm"></button></div><button class="btn w" id="pfReset"><svg class="i" data-i="reset"></svg>Về mặc định</button></div></section><section class="panel" id="p-audio"><div class="blk"><div class="tog"><div><b>Loa</b><small id="spkState"></small></div><button class="sw" id="swSpk" role="switch" aria-label="Loa"></button></div><div class="rng-row"><input class="rng" id="vol" type="range" min="0" max="150" step="5"><span class="rng-val" id="volv"></span></div></div><div class="blk"><span class="lab">Độ trễ đệm âm thanh</span><div class="seg" id="auBuf"></div><div class="hint">Thấp: khớp hình hơn. Cao: ít rè, ngắt quãng khi mạng chập chờn.</div></div><div class="blk" id="sinkBlk" hidden><span class="lab">Thiết bị phát</span><select class="inp" id="spkDev" aria-label="Thiết bị phát"></select></div><div class="blk"><div class="tog"><div><b>Micro</b><small id="micState"></small></div><button class="sw" id="swMic" role="switch" aria-label="Micro"></button></div><div class="meter"><i id="micLv"></i></div></div><div class="blk"><span class="lab">Thiết bị thu</span><select class="inp" id="micDev" aria-label="Thiết bị thu"></select><div class="hint">Trong desktop, chọn micro mặc định “VPS Mic”.</div></div><div class="blk"><dl class="kv"><dt>Máy chủ</dt><dd id="auSrv">Đang kiểm tra…</dd><dt>Định dạng</dt><dd id="auFmt">—</dd></dl><button class="btn w" data-a="mixer" id="bMixer" style="margin-top:10px"><svg class="i" data-i="sliders"></svg>Mở bộ trộn âm thanh</button></div></section><section class="panel" id="p-clip"><div class="blk"><div class="tog"><div><b>Đồng bộ hai chiều</b><small id="clipLive"></small></div><button class="sw" id="swClip" role="switch" aria-label="Đồng bộ hai chiều"></button></div><div class="note" id="clipPerm" hidden>Cấp quyền đọc clipboard để tự gửi chữ và ảnh lên XFCE khi quay lại tab.<br><button class="btn" style="margin-top:7px" id="clipGrant">Cấp quyền</button></div></div><div class="blk"><span class="lab">Nội dung mới nhất <em id="clipMeta"></em></span><div class="prev" id="clipPrev">Chưa có nội dung.</div><div class="grid g2" style="margin-top:8px"><button class="btn" id="clipToLocal">Chép về máy</button><button class="btn" id="clipFromLocal">Dán lên XFCE</button></div></div><div class="blk"><span class="lab">Gửi chữ lên XFCE</span><textarea class="inp" id="clipText" placeholder="Nhập hoặc dán văn bản…"></textarea><div class="grid g2" style="margin-top:8px"><button class="btn pri" id="clipSend">Gửi vào clipboard</button><button class="btn" id="clipType">Gõ vào ứng dụng</button></div></div></section><section class="panel" id="p-kbd"><div class="blk"><span class="lab">Kiểu gõ tiếng Việt <em id="imeState"></em></span><div id="imeOpts"></div></div><div class="blk"><span class="lab">Phím giữ <em>bấm trước, rồi gõ hoặc bấm chuột</em></span><div class="kmods" id="mods"><button class="chip" data-m="Ctrl">Ctrl</button><button class="chip" data-m="Alt">Alt</button><button class="chip" data-m="Shift">Shift</button><button class="chip" data-m="Super">Win</button></div></div><div class="blk"><span class="lab">Phím tắt</span><div class="grid g3" id="keys"></div></div><div class="blk"><div class="grid g2"><button class="btn" id="bSoft"><svg class="i" data-i="kbd"></svg>Phím ảo</button><button class="btn" id="bRel">Nhả phím kẹt</button></div></div></section><section class="panel" id="p-apps"><div class="blk"><span class="lab">Mở ứng dụng</span><div class="grid g3" id="apps"></div></div></section><section class="panel" id="p-util"><div class="blk"><span class="lab">Hệ thống</span><dl class="kv"><dt>Đồ họa</dt><dd id="gpuName">Đang kiểm tra…</dd><dt>Chế độ</dt><dd id="gpuMode">—</dd></dl><div class="hint" id="gpuNote"></div></div><div class="blk"><span class="lab">Điều khiển</span><div class="tog"><div><b>Chỉ xem</b><small id="">Chặn chuột và bàn phím</small></div><button class="sw" id="swView" role="switch" aria-label="Chỉ xem"></button></div><div class="tog"><div><b>Ẩn panel XFCE</b><small id="">Tự ẩn thanh panel trong desktop</small></div><button class="sw" id="swPanel" role="switch" aria-label="Ẩn panel XFCE"></button></div><div class="tog"><div><b>Giữ kết nối</b><small id="kaDesc">Ping nền, Wake Lock, âm thanh im lặng</small></div><button class="sw" id="swKa" role="switch" aria-label="Giữ kết nối"></button></div><div class="stat" id="kaStat"></div></div><div class="blk" id=extBlk><span class="lab">Ping từ bên ngoài</span><div class="tog"><div><b id="extT">Đang kiểm tra…</b><small id="extS"></small></div><span class="xpill" id="extP">…</span></div><div class="stat" id="extStat"></div></div><div class="blk"><span class="lab">Trạng thái API <em id="extChk"></em></span><div id="extRows"></div><div class="hint" id="extHint"></div></div><div class="blk"><div class="grid g2"><button class="btn" id="bShot"><svg class="i" data-i="camera"></svg>Chụp màn hình</button><button class="btn" id="bHealth"><svg class="i" data-i="link"></svg>Link health</button><button class="btn bad" id="bRestart" style="grid-column:span 2"><svg class="i" data-i="power"></svg>Khởi động lại phiên XFCE</button></div></div></section><section class="panel" id="p-custom"><div class="blk"><span class="lab">Vị trí thanh công cụ</span><div class="seg" id="uiSide"></div></div><div class="blk"><span class="lab">Tự đóng khi không tương tác</span><div class="seg" id="uiDelay"></div><div class="tog"><div><b>Ghim luôn hiện</b></div><button class="sw" id="swPin" role="switch" aria-label="Ghim luôn hiện"></button></div><div class="tog"><div><b>Chừa chỗ khi ghim</b><small id="">Desktop không bị thanh che</small></div><button class="sw" id="swReserve" role="switch" aria-label="Chừa chỗ khi ghim"></button></div><div class="tog"><div><b>Bấm ra ngoài để đóng</b></div><button class="sw" id="swOutside" role="switch" aria-label="Bấm ra ngoài để đóng"></button></div></div><div class="blk"><span class="lab">Cách mở</span><div class="seg" id="uiTrig"></div><div class="hint">Kéo tay kéo để đổi vị trí hoặc đưa sang cạnh khác. Phím tắt: Ctrl+Alt+M.</div><span class="lab" style="margin-top:12px">Độ rõ của tay kéo</span><div class="rng-row"><input class="rng" id="uiHop" type="range" min="20" max="100" step="5"><span class="rng-val" id="uiHopv"></span></div></div><div class="blk"><span class="lab">Kiểu dáng</span><div class="seg" id="uiStyle"></div><div style="height:8px"></div><div class="seg" id="uiSize"></div><div class="tog"><div><b>Hiện tên dưới nút</b></div><button class="sw" id="swLabels" role="switch" aria-label="Hiện tên dưới nút"></button></div><span class="lab" style="margin-top:6px">Độ đục của nền</span><div class="rng-row"><input class="rng" id="uiAlpha" type="range" min="60" max="100" step="2"><span class="rng-val" id="uiAlphav"></span></div></div><div class="blk"><span class="lab">Màu sắc</span><div class="seg" id="uiTheme"></div><div class="sws" id="uiAccent" style="margin-top:10px"></div></div><div class="blk"><span class="lab">Nút trên thanh</span><div id="uiTools"></div></div><div class="blk"><button class="btn w" id="uiReset"><svg class="i" data-i="reset"></svg>Khôi phục giao diện mặc định</button></div></section></div><div class="pf"><div class="st" id="st"><i class="dot"></i><span id="stT">Đang khởi động…</span></div><div class="mono"><span id="resTxt"></span> · <span class="lat" id="lat">— ms</span></div></div></aside>
+<div id="recon" hidden><span class="spin"></span>Mất kết nối, đang nối lại…</div>
+<div id="splash"><div class="card"><h1>XFCE Desktop</h1><p id="sub">Đang khởi động…</p><ul class="steps"><li id="s1"><i></i>Tải lõi noVNC</li><li id="s2"><i></i>Kết nối máy chủ</li><li id="s3"><i></i>Vào desktop</li></ul><div class="spin" id="spin"></div><div id="err" hidden><b id="errT"></b><span id="errM"></span><button class="btn pri w" id="errRe">Thử lại</button></div></div></div>
+<div id="toast" role="status"></div>
+<div id="tip" hidden></div>
 
 <script type="module">
 const VOWEL_TABLE = {
@@ -1439,16 +1515,34 @@ const store = {
   set(k, v) { try { localStorage.setItem('xfce.' + k, JSON.stringify(v)); } catch (e) {} }
 };
 const ICONS = {
-  monitor: '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/>',
-  clip: '<rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>',
-  kbd: '<rect width="20" height="14" x="2" y="5" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h8"/>',
-  sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
-  globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20"/>',
-  refresh: '<path d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16M3 21v-5h5"/>',
-  max: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
-  gauge: '<path d="M3.3 18a10 10 0 1 1 17.4 0"/><path d="M12 14l4-5"/><circle cx="12" cy="14" r="1.4"/>'
+  monitor: '<rect x="2.5" y="3.5" width="19" height="13" rx="2"/><path d="M8.5 20.5h7M12 16.5v4"/>',
+  gauge: '<path d="M4 18a9 9 0 1 1 16 0"/><path d="m12 14 4-4.5"/><circle cx="12" cy="14" r="1.3"/>',
+  volume: '<path d="M11 5 6.5 9H3v6h3.5L11 19zM15 9a4.2 4.2 0 0 1 0 6M17.8 6.2a8.2 8.2 0 0 1 0 11.6"/>',
+  clip: '<rect x="8" y="2.5" width="8" height="4" rx="1"/><path d="M16 4.5h2a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2h2"/>',
+  kbd: '<rect x="2.5" y="5.5" width="19" height="13" rx="2"/><path d="M6 9.5h.01M10 9.5h.01M14 9.5h.01M18 9.5h.01M7.5 14.5h9"/>',
+  grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>',
+  sliders: '<path d="M4 6h10M18 6h2M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="16" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M10.3 3h3.4l.5 2.4 1.5.8 2.3-.8 1.7 3-1.8 1.6v1.9l1.8 1.7-1.7 2.9-2.3-.7-1.5.8-.5 2.4h-3.4l-.5-2.4-1.5-.8-2.3.7-1.7-2.9 1.8-1.7V10L4.3 8.400 6 5.400l2.3.8 1.5-.8z"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/>',
+  camera: '<path d="M4 7.5h3l1.8-2.5h6.4L17 7.500h3a1 1 0 0 1 1 1V18a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8.500a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/>',
+  refresh: '<path d="M3.5 12a8.500 8.500 0 0 1 14.5-6L20.500 8.500M20.500 3.500v5h-5M20.500 12A8.500 8.500 0 0 1 6 18L3.500 15.500M3.500 20.500v-5h5"/>',
+  reset: '<path d="M4 10a8 8 0 1 1 .5 6M4 4v6h6"/>',
+  max: '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>',
+  min: '<path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/>',
+  pin: '<path d="M9 3.5h6M10 3.500v6l-3 4h10l-3-4v-6M12 13.500v7"/>',
+  chevron: '<path d="m9 5 7 7-7 7"/>', up: '<path d="m6 15 6-6 6 6"/>', down: '<path d="m6 9 6 6 6-6"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  link: '<path d="M10 14a4 4 0 0 0 6 .4l3-3a4.2 4.2 0 0 0-6-6l-1.500 1.5M14 10a4 4 0 0 0-6-.4l-3 3a4.2 4.2 0 0 0 6 6l1.5-1.500"/>',
+  power: '<path d="M12 3v9M7 6.500a8 8 0 1 0 10 0"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4.500A1.500 1.500 0 0 1 3 13.500v-9A1.500 1.500 0 0 1 4.500 3h9A1.500 1.500 0 0 1 15 4.500V5"/>',
+  terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',
+  folder: '<path d="M3 6.500a1.500 1.500 0 0 1 1.500-1.500H9l2 2.500h8.500A1.500 1.500 0 0 1 21 9v9a1.500 1.500 0 0 1-1.500 1.500h-15A1.500 1.500 0 0 1 3 18z"/>',
+  file: '<path d="M14 3H6.500A1.500 1.500 0 0 0 5 4.500v15A1.500 1.500 0 0 0 6.500 21h11a1.500 1.500 0 0 0 1.500-1.500V8zM14 3v5h5M8.500 13h7M8.500 16.500h5"/>',
+  chart: '<path d="M4 4v16h16M7.500 15l3.5-4 3 2.500 4.5-6"/>'
 };
-$$('svg[data-i]').forEach(s => { s.setAttribute('viewBox', '0 0 24 24'); s.innerHTML = ICONS[s.dataset.i] || ''; });
+const svg = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ''}</svg>`;
+const fillRange = e => e.style.setProperty('--p', ((e.value - e.min) / (e.max - e.min) * 100) + '%');
+$$('svg[data-i]').forEach(s => { s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true'); s.innerHTML = ICONS[s.dataset.i] || ''; });
 
 /* ---------------------------------------------------------------- hằng số */
 const SCALES = [
@@ -1468,7 +1562,7 @@ const SHORT = [
   ['Alt+Tab', 'Đổi cửa sổ'], ['Super', 'Menu ứng dụng'], ['Esc', ''], ['Tab', ''], ['Ctrl+Alt+T', 'Terminal'], ['Alt+F4', 'Đóng cửa sổ'],
   ['Ctrl+C', 'Sao chép'], ['Ctrl+V', 'Dán'], ['Ctrl+Z', 'Hoàn tác'], ['Print', 'Chụp màn hình'], ['Ctrl+Alt+Del', ''], ['Ctrl+Shift+Esc', 'Task manager']
 ];
-const APPS = [['terminal', '⌨️', 'Terminal'], ['chrome', '🌐', 'Chrome'], ['files', '📁', 'Tệp'], ['editor', '📝', 'Soạn thảo'], ['monitor', '📈', 'htop'], ['settings', '⚙️', 'Cài đặt']];
+const APPS = [['terminal', 'terminal', 'Terminal'], ['chrome', 'globe', 'Chrome'], ['files', 'folder', 'Tệp'], ['editor', 'file', 'Soạn thảo'], ['monitor', 'chart', 'htop'], ['taskmgr', 'gauge', 'Tác vụ'], ['mixer', 'volume', 'Âm thanh'], ['settings', 'gear', 'Cài đặt']];
 const KS = {
   Ctrl: [0xFFE3, 'ControlLeft'], Alt: [0xFFE9, 'AltLeft'], Shift: [0xFFE1, 'ShiftLeft'], Super: [0xFFEB, 'MetaLeft'],
   Esc: [0xFF1B, 'Escape'], Tab: [0xFF09, 'Tab'], F4: [0xFFC1, 'F4'], Print: [0xFF61, 'PrintScreen'], Del: [0xFFFF, 'Delete'],
@@ -1492,9 +1586,7 @@ const coarse = matchMedia('(pointer:coarse)').matches;
 let toastT;
 function toast(t, ms = 1800) { const e = $('#toast'); e.textContent = t; e.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => e.classList.remove('show'), ms); }
 function setStatus(t, cls) {
-  const st = $('#st'); st.className = 'st ' + (cls || 'warn');
-  st.innerHTML = cls === 'ok' ? '<svg class="i" viewBox="0 0 24 24"><path d="M5 12.5 10 17.5 19 7"/></svg><span></span>' : cls === 'bad' ? '<svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg><span></span>' : '<span class="sp"></span><span></span>';
-  st.lastChild.textContent = t;
+  cls = cls || 'warn'; $('#st').className = 'st ' + cls; $('#stT').textContent = t; $('#bStat').className = 'db ' + cls; $('#bStat').dataset.tip = t; $('#handle').className = cls;
 }
 const mark = (i, s) => { $('#s' + i).className = s; };
 const sub = t => { $('#sub').textContent = t; };
@@ -1508,27 +1600,178 @@ async function api(path, body) {
 }
 const focusRemote = () => { if (ime === 'os' || (coarse && sinkWanted)) sink.focus({ preventScroll: true }); else rfb && rfb.focus(); };
 // nút bấm không cướp focus của màn hình điều khiển
-document.addEventListener('mousedown', e => { if (e.target.closest('header button, .chip, .opt, .sw, .btn, .lnk, .seg button')) e.preventDefault(); });
+document.addEventListener('mousedown', e => { if (e.target.closest('#dock button, .chip, .opt, .sw, .btn, .x, .seg button, .swatch')) e.preventDefault(); });
 
-/* ---------------------------------------------------------------- bảng điều khiển */
-function openPanel(id) {
-  panelOpen = id === panelOpen ? null : id;
-  $$('.panel').forEach(p => p.classList.toggle('on', p.id === 'p-' + panelOpen));
-  $$('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === panelOpen));
-  $('#scrim').classList.toggle('on', !!panelOpen);
-  if (panelOpen === 'res') { syncRes(); paintRes(); }
-  if (panelOpen === 'perf') paintPerf();
-  if (panelOpen === 'util') { refreshPanel(); paintKa(); extStart(); }
-  if (panelOpen === 'clip') paintClip();
-  if (!panelOpen) focusRemote();
+/* ---------------------------------------------------------------- THANH CÔNG CỤ (dock) + bảng cài đặt */
+const TITLES = { res: 'Hiển thị', perf: 'Hiệu năng', audio: 'Âm thanh', clip: 'Clipboard', kbd: 'Bàn phím', apps: 'Ứng dụng', util: 'Phiên & hệ thống', custom: 'Tùy biến giao diện' };
+const TOOLS = {
+  res: { t: 'Hiển thị', i: 'monitor', tab: true }, perf: { t: 'Hiệu năng', i: 'gauge', tab: true }, audio: { t: 'Âm thanh', i: 'volume', tab: true },
+  clip: { t: 'Clipboard', i: 'clip', tab: true }, kbd: { t: 'Bàn phím', i: 'kbd', tab: true }, apps: { t: 'Ứng dụng', i: 'grid', tab: true },
+  util: { t: 'Hệ thống', i: 'sliders', tab: true }, chrome: { t: 'Chrome', i: 'globe', run: () => launch('chrome', 'Chrome') },
+  shot: { t: 'Chụp ảnh', i: 'camera', run: () => screenshot() }, reconnect: { t: 'Kết nối lại', i: 'refresh', run: () => reconnect() },
+  fs: { t: 'Toàn màn hình', i: 'max', run: () => toggleFs() }
+};
+const UI_DEF = { side: 'right', delay: 5, pinned: false, reserve: true, outside: true, trigger: 'click', hop: 75, pos: .5, style: 'float', size: 'm', labels: false, alpha: 96, theme: 'dark', accent: '#4c8dff', order: Object.keys(TOOLS), off: ['shot'] };
+const SIDES = ['left', 'right', 'top', 'bottom'];
+const ACCENTS = ['#4c8dff', '#2fb59a', '#8b7cf6', '#e8713c', '#d95c8a', '#c9a227'];
+function loadUi() {
+  const u = Object.assign({}, UI_DEF, store.get('ui1', {}));
+  if (!SIDES.includes(u.side)) u.side = 'right';
+  if (![3, 5, 10, 30].includes(u.delay)) u.delay = 5;
+  if (!/^#[0-9a-f]{6}$/i.test(u.accent)) u.accent = UI_DEF.accent;
+  const known = Array.isArray(u.order) ? u.order.filter((k, n, a) => TOOLS[k] && a.indexOf(k) === n) : [];
+  u.order = known.concat(UI_DEF.order.filter(k => !known.includes(k)));
+  u.off = Array.isArray(u.off) ? u.off : [];
+  u.pos = Math.min(1, Math.max(0, +u.pos || 0));
+  return u;
 }
-$$('[data-tab]').forEach(b => b.onclick = () => openPanel(b.dataset.tab));
-$$('[data-close]').forEach(b => b.onclick = () => openPanel(panelOpen));
-$('#scrim').onclick = () => openPanel(panelOpen);
-addEventListener('keydown', e => {
-  if (e.key === 'Escape' && panelOpen) { e.preventDefault(); e.stopPropagation(); openPanel(panelOpen); }
-  if (e.ctrlKey && e.altKey && !e.shiftKey && e.code === 'KeyM') { e.preventDefault(); e.stopPropagation(); document.body.classList.toggle('bar'); }
+let ui = loadUi();
+const saveUi = () => store.set('ui1', ui);
+const dock = $('#dock'), drawer = $('#drawer'), handle = $('#handle'), tip = $('#tip');
+let dockOpen = false, idleT = null, overUI = new Set(), hoverT = null, edgeT = null, drag = null, holdModal = false;
+
+const typing = () => { const a = document.activeElement; return !!a && drawer.contains(a) && a.matches('textarea,select,input:not([type=range]):not([type=color])'); };
+function armIdle() {
+  clearTimeout(idleT);
+  if (!dockOpen || ui.pinned) return;
+  idleT = setTimeout(() => { if (overUI.size || drag || holdModal || typing()) armIdle(); else closeDock(); }, ui.delay * 1000);
+}
+function openDock() { dockOpen = true; document.body.classList.add('dock-open'); measureDock(); armIdle(); }
+function closeDock() {
+  closePanel(false); tip.hidden = true;
+  if (!ui.pinned) { dockOpen = false; document.body.classList.remove('dock-open'); overUI.clear(); clearTimeout(idleT); }
+  if (document.activeElement && (dock.contains(document.activeElement) || drawer.contains(document.activeElement))) document.activeElement.blur();
+  focusRemote();
+}
+function openPanel(id) {
+  if (!id || id === panelOpen) { closePanel(true); return; }
+  panelOpen = id; openDock();
+  $$('.panel').forEach(p => p.classList.toggle('on', p.id === 'p-' + id));
+  $$('#dock [data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === id));
+  $('#dTitle').textContent = TITLES[id]; drawer.classList.add('on'); drawer.querySelector('.body').scrollTop = 0;
+  if (id === 'res') { syncRes(); paintRes(); }
+  if (id === 'perf') paintPerf();
+  if (id === 'util') { refreshPanel(); paintKa(); extStart(); paintSys(); }
+  if (id === 'clip') paintClip();
+  if (id === 'audio') { paintAudio(); paintSys(); listDevices(); }
+  if (id === 'custom') paintUi();
+}
+function closePanel(refocus) {
+  if (!panelOpen) return;
+  panelOpen = null; drawer.classList.remove('on'); overUI.delete(drawer);
+  $$('#dock [data-tab]').forEach(b => b.classList.remove('on'));
+  armIdle(); if (refocus) focusRemote();
+}
+function measureDock() {
+  document.documentElement.style.setProperty('--dw', (dock.offsetWidth + (ui.style === 'float' ? 10 : 0)) + 'px');
+  document.documentElement.style.setProperty('--dh', (dock.offsetHeight + (ui.style === 'float' ? 10 : 0)) + 'px');
+  const st = $('#stage').style; st.left = st.right = st.top = st.bottom = '0px';
+  if (ui.pinned && ui.reserve) st[ui.side] = (ui.side === 'left' || ui.side === 'right' ? dock.offsetWidth : dock.offsetHeight) + (ui.style === 'float' ? 20 : 0) + 'px';
+}
+function buildDock() {
+  $('#dockTools').innerHTML = ui.order.filter(k => !ui.off.includes(k)).map(k => { const t = TOOLS[k]; return `<button class="db" ${t.tab ? `data-tab="${k}"` : `data-run="${k}"`} data-tip="${t.t}">${svg(t.i)}<span>${t.t}</span></button>`; }).join('');
+  $$('#dock [data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === panelOpen));
+  paintFs();
+}
+function applyUi() {
+  const b = document.body, r = document.documentElement;
+  b.dataset.side = ui.side; b.dataset.style = ui.style; b.classList.toggle('labels', ui.labels);
+  r.dataset.theme = ui.theme;
+  const size = { s: [36, 17], m: [42, 19], l: [50, 23] }[ui.size] || [42, 19];
+  const n = parseInt(ui.accent.slice(1), 16), lum = (.299 * (n >> 16) + .587 * ((n >> 8) & 255) + .114 * (n & 255));
+  for (const [k, v] of [['--accent', ui.accent], ['--on-accent', lum > 165 ? '#101114' : '#fff'], ['--btn', size[0] + 'px'], ['--ico', size[1] + 'px'], ['--alpha', ui.alpha / 100], ['--hop', ui.hop / 100], ['--pos', ui.pos]]) r.style.setProperty(k, v);
+  $('#bPin').classList.toggle('on', ui.pinned);
+  const arrow = { right: 0, left: 180, bottom: 90, top: -90 }[ui.side]; $('#hideIco').style.transform = `rotate(${arrow}deg)`;
+  if (ui.pinned) { dockOpen = true; b.classList.add('dock-open'); }
+  buildDock(); requestAnimationFrame(measureDock); setTimeout(measureDock, 260); armIdle();
+}
+const SEGS = {
+  uiSide: ['side', [['left', 'Trái'], ['right', 'Phải'], ['top', 'Trên'], ['bottom', 'Dưới']]],
+  uiDelay: ['delay', [[3, '3 giây'], [5, '5 giây'], [10, '10 giây'], [30, '30 giây']]],
+  uiTrig: ['trigger', [['click', 'Bấm'], ['hover', 'Rê chuột'], ['edge', 'Chạm mép']]],
+  uiStyle: ['style', [['float', 'Nổi'], ['edge', 'Dính mép']]],
+  uiSize: ['size', [['s', 'Nhỏ'], ['m', 'Vừa'], ['l', 'Lớn']]],
+  uiTheme: ['theme', [['dark', 'Tối'], ['light', 'Sáng']]]
+};
+function paintUi() {
+  for (const [id, [key, list]] of Object.entries(SEGS)) $('#' + id).innerHTML = list.map(([v, t]) => `<button class="${ui[key] === v ? 'on' : ''}" data-v="${v}">${t}</button>`).join('');
+  sw('#swPin', ui.pinned); sw('#swReserve', ui.reserve); sw('#swOutside', ui.outside); sw('#swLabels', ui.labels);
+  for (const [id, key] of [['uiHop', 'hop'], ['uiAlpha', 'alpha']]) { const e = $('#' + id); e.value = ui[key]; $('#' + id + 'v').textContent = ui[key] + '%'; fillRange(e); }
+  $('#uiAccent').innerHTML = ACCENTS.map(c => `<button class="swatch ${c === ui.accent ? 'on' : ''}" style="background:${c}" data-c="${c}" aria-label="Màu ${c}"></button>`).join('') + `<input type="color" id="uiColor" value="${ui.accent}" aria-label="Màu tự chọn">`;
+  $('#uiTools').innerHTML = ui.order.map((k, n) => `<div class="tl" data-k="${k}">${svg(TOOLS[k].i)}<b>${TOOLS[k].t}</b><button class="x" data-mv="-1" aria-label="Đưa lên" ${n ? '' : 'disabled'}>${svg('up')}</button><button class="x" data-mv="1" aria-label="Đưa xuống" ${n < ui.order.length - 1 ? '' : 'disabled'}>${svg('down')}</button><button class="sw ${ui.off.includes(k) ? '' : 'on'}" role="switch" aria-label="Hiện ${TOOLS[k].t}"></button></div>`).join('');
+}
+function setUi(patch) { Object.assign(ui, patch); saveUi(); applyUi(); if (panelOpen === 'custom') paintUi(); }
+for (const [id, [key, list]] of Object.entries(SEGS)) $('#' + id).onclick = e => { const b = e.target.closest('[data-v]'); if (b) setUi({ [key]: list.find(([v]) => String(v) === b.dataset.v)[0] }); };
+$('#swPin').onclick = $('#bPin').onclick = () => { setUi({ pinned: !ui.pinned }); toast(ui.pinned ? 'Đã ghim thanh công cụ' : `Thanh công cụ sẽ tự đóng sau ${ui.delay} giây`); };
+$('#swReserve').onclick = () => setUi({ reserve: !ui.reserve });
+$('#swOutside').onclick = () => setUi({ outside: !ui.outside });
+$('#swLabels').onclick = () => setUi({ labels: !ui.labels });
+$('#uiHop').oninput = e => { setUi({ hop: +e.target.value }); };
+$('#uiAlpha').oninput = e => { setUi({ alpha: +e.target.value }); };
+$('#uiAccent').onclick = e => { const b = e.target.closest('[data-c]'); if (b) setUi({ accent: b.dataset.c }); };
+$('#uiAccent').onchange = e => { if (e.target.id === 'uiColor') setUi({ accent: e.target.value }); };
+$('#uiTools').onclick = e => {
+  const row = e.target.closest('[data-k]'); if (!row) return; const k = row.dataset.k, mv = e.target.closest('[data-mv]');
+  if (mv) { const o = ui.order.slice(), n = o.indexOf(k), m = n + +mv.dataset.mv; if (m < 0 || m >= o.length) return; [o[n], o[m]] = [o[m], o[n]]; setUi({ order: o }); }
+  else if (e.target.closest('.sw')) setUi({ off: ui.off.includes(k) ? ui.off.filter(x => x !== k) : ui.off.concat(k) });
+};
+$('#uiReset').onclick = () => { ui = Object.assign({}, UI_DEF, { order: UI_DEF.order.slice(), off: UI_DEF.off.slice() }); setUi({}); toast('Đã khôi phục giao diện mặc định'); };
+
+dock.addEventListener('click', e => {
+  const b = e.target.closest('.db'); if (!b) return;
+  tip.hidden = true;
+  if (b.dataset.tab) openPanel(b.dataset.tab);
+  else if (b.dataset.run) { TOOLS[b.dataset.run].run(); if (b.dataset.run !== 'fs') focusRemote(); }
+});
+$('#bHide').onclick = () => { if (ui.pinned) { ui.pinned = false; saveUi(); applyUi(); } closeDock(); };
+$('#dClose').onclick = () => closePanel(true);
+for (const el of [dock, drawer]) {
+  el.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') { overUI.add(el); armIdle(); } });
+  el.addEventListener('pointerleave', e => { overUI.delete(el); tip.hidden = true; armIdle(); });
+  for (const ev of ['pointerdown', 'pointermove', 'wheel', 'keydown', 'input', 'focusout', 'touchmove']) el.addEventListener(ev, armIdle, { passive: true });
+}
+drawer.querySelector('.body').addEventListener('scroll', armIdle, { passive: true });
+drawer.addEventListener('change', e => { if (e.target.matches('select')) e.target.blur(); });
+dock.addEventListener('pointerover', e => {
+  const b = e.target.closest('[data-tip]'); if (!b || e.pointerType !== 'mouse' || (ui.labels && b.id !== 'bStat') || panelOpen) { tip.hidden = true; return; }
+  tip.textContent = b.dataset.tip; tip.hidden = false;
+  const r = b.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight, cx = r.left + r.width / 2 - w / 2, cy = r.top + r.height / 2 - h / 2;
+  const [x, y] = { right: [r.left - w - 12, cy], left: [r.right + 12, cy], top: [cx, r.bottom + 12], bottom: [cx, r.top - h - 12] }[ui.side];
+  tip.style.left = Math.max(4, Math.min(innerWidth - w - 4, x)) + 'px'; tip.style.top = Math.max(4, Math.min(innerHeight - h - 4, y)) + 'px';
+});
+// noVNC chặn sự kiện chuột nổi bọt trên canvas, nên mọi lắng nghe bên ngoài dock phải dùng pha capture
+addEventListener('pointerdown', e => {
+  if (dock.contains(e.target) || drawer.contains(e.target) || handle.contains(e.target)) return;
+  overUI.clear();
+  if (ui.outside && $('#stage').contains(e.target) && (dockOpen || panelOpen)) closeDock();
 }, true);
+addEventListener('mousemove', e => {
+  if (ui.trigger !== 'edge' || dockOpen || e.buttons) { clearTimeout(edgeT); edgeT = null; return; }
+  const d = { left: e.clientX, right: innerWidth - 1 - e.clientX, top: e.clientY, bottom: innerHeight - 1 - e.clientY }[ui.side];
+  if (d <= 2) { if (!edgeT) edgeT = setTimeout(() => { edgeT = null; openDock(); setTimeout(nudgeAway, 240); }, 350); }
+  else { clearTimeout(edgeT); edgeT = null; }
+}, true);
+handle.addEventListener('pointerdown', e => { e.preventDefault(); handle.setPointerCapture(e.pointerId); drag = { x: e.clientX, y: e.clientY, moved: false }; clearTimeout(hoverT); });
+handle.addEventListener('pointermove', e => {
+  if (!drag) return;
+  if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 8) return;
+  drag.moved = true;
+  const d = { left: e.clientX, right: innerWidth - e.clientX, top: e.clientY, bottom: innerHeight - e.clientY };
+  const side = SIDES.reduce((a, b) => d[b] < d[a] ? b : a, ui.side);
+  const vert = side === 'left' || side === 'right';
+  ui.side = side; ui.pos = Math.min(1, Math.max(0, ((vert ? e.clientY : e.clientX) - 32) / Math.max(1, (vert ? innerHeight : innerWidth) - 64)));
+  document.body.dataset.side = side; document.documentElement.style.setProperty('--pos', ui.pos);
+});
+handle.addEventListener('pointerup', () => { const d = drag; drag = null; if (!d) return; if (d.moved) { saveUi(); applyUi(); if (panelOpen === 'custom') paintUi(); } else openDock(); });
+handle.addEventListener('pointercancel', () => { drag = null; });
+handle.addEventListener('click', e => { if (e.detail === 0) openDock(); });   // bàn phím
+handle.addEventListener('mouseenter', () => { if (ui.trigger !== 'click') hoverT = setTimeout(openDock, 250); });
+handle.addEventListener('mouseleave', () => clearTimeout(hoverT));
+addEventListener('keydown', e => {
+  if (e.key === 'Escape' && panelOpen) { e.preventDefault(); e.stopPropagation(); closePanel(true); }
+  if (e.ctrlKey && e.altKey && !e.shiftKey && e.code === 'KeyM') { e.preventDefault(); e.stopPropagation(); if (dockOpen) { if (ui.pinned) { ui.pinned = false; saveUi(); applyUi(); } closeDock(); } else openDock(); }
+}, true);
+addEventListener('resize', () => requestAnimationFrame(measureDock));
 
 /* ---------------------------------------------------------------- áp cấu hình */
 function applyScale() {
@@ -1559,11 +1802,11 @@ $('#cApply').onclick = () => { const w = parseInt($('#cw').value, 10), h = parse
 
 /* ---------------------------------------------------------------- HIỆU NĂNG & TỰ ĐỘNG VỪA KHÍT */
 const PROFILES = {
-  ultra: { t: 'Siêu nét', e: '💎', q: 9, c: 0, cap: 'none', d: 'LAN / mạng rất tốt: nét tối đa, tốn băng thông nhất.' },
-  high: { t: 'Nét cao', e: '✨', q: 8, c: 1, cap: 'fhd', d: 'Mạng tốt: hình rất nét, vẫn khá mượt.' },
-  balanced: { t: 'Cân bằng', e: '⚖️', q: 6, c: 4, cap: 'fhd', d: 'Khuyên dùng: mượt và đủ nét qua tunnel Cloudflare.' },
-  low: { t: 'Tiết kiệm', e: '🍃', q: 3, c: 7, cap: 'hd', d: 'Mạng yếu / 4G: ít dữ liệu hơn, giảm lag rõ rệt.' },
-  min: { t: 'Siêu tiết kiệm', e: '🐢', q: 1, c: 9, cap: 'qhd', d: 'Mạng rất chậm: ưu tiên phản hồi nhanh, hình hơi mềm.' }
+  ultra: { t: 'Siêu nét', q: 9, c: 0, cap: 'none', d: 'LAN / mạng rất tốt: nét tối đa, tốn băng thông nhất.' },
+  high: { t: 'Nét cao', q: 8, c: 1, cap: 'fhd', d: 'Mạng tốt: hình rất nét, vẫn khá mượt.' },
+  balanced: { t: 'Cân bằng', q: 6, c: 4, cap: 'fhd', d: 'Khuyên dùng: mượt và đủ nét qua tunnel Cloudflare.' },
+  low: { t: 'Tiết kiệm', q: 3, c: 7, cap: 'hd', d: 'Mạng yếu / 4G: ít dữ liệu hơn, giảm lag rõ rệt.' },
+  min: { t: 'Siêu tiết kiệm', q: 1, c: 9, cap: 'qhd', d: 'Mạng rất chậm: ưu tiên phản hồi nhanh, hình hơi mềm.' }
 };
 const LADDER = ['ultra', 'high', 'balanced', 'low', 'min'];
 const CAPS = {
@@ -1595,16 +1838,16 @@ async function applyFps() {
 }
 function paintPerf() {
   const pg = $('#pfProfiles'); if (!pg) return;
-  pg.innerHTML = LADDER.map(k => `<button class="chip app ${k === perf.profile ? 'on' : ''}" data-p="${k}"><span class="e">${PROFILES[k].e}</span>${PROFILES[k].t}</button>`).join('')
-    + `<button class="chip app ${perf.profile === 'custom' ? 'on' : ''}" data-p="custom" style="opacity:${perf.profile === 'custom' ? 1 : .45}"><span class="e">🎛️</span>Tùy chỉnh</button>`;
+  pg.innerHTML = LADDER.map(k => `<button class="chip ${k === perf.profile ? 'on' : ''}" data-p="${k}">${PROFILES[k].t}</button>`).join('')
+    + `<button class="chip ${perf.profile === 'custom' ? 'on' : ''}" data-p="custom" style="opacity:${perf.profile === 'custom' ? 1 : .5}">Tùy chỉnh</button>`;
   $('#pfDesc').textContent = perf.profile === 'custom' ? 'Tùy chỉnh: bạn đang tự đặt chất lượng / nén / giới hạn độ phân giải.' : PROFILES[perf.profile].d;
   $('#pfFps').innerHTML = FPSES.map(n => `<button class="${n === perf.fps ? 'on' : ''}" data-f="${n}">${n}${n === 60 ? '<small>mặc định</small>' : ''}</button>`).join('');
   const fn = $('#pfFpsNote');
   fn.className = 'hint ' + (fpsState === 'fail' ? 'bad' : fpsState === 'ok' ? 'ok' : '');
   fn.textContent = fpsState === 'fail' ? 'Máy chủ chưa đổi được FPS. Cài tigervnc-tools rồi chạy: bash vps.sh reinstall' : fpsState === 'ok' ? 'Đã áp dụng trên máy chủ. FPS thấp = ít dữ liệu, đỡ lag khi mạng yếu.' : 'FPS thấp = ít dữ liệu, đỡ lag khi mạng yếu.';
-  for (const [r, v, k] of [['#rq', '#rqv', 'q'], ['#rc', '#rcv', 'c']]) { $(r).value = perf[k]; $(v).textContent = perf[k]; $(r).style.setProperty('--p', (perf[k] / 9 * 100) + '%'); }
+  for (const [r, v, k] of [['#rq', '#rqv', 'q'], ['#rc', '#rcv', 'c']]) { $(r).value = perf[k]; $(v).textContent = perf[k]; fillRange($(r)); }
   $('#pfCap').innerHTML = Object.entries(CAPS).map(([k, v]) => `<button class="${k === perf.cap ? 'on' : ''}" data-c="${k}">${v.t}<small>${v.s}</small></button>`).join('');
-  $('#pfCapNote').textContent = scale === 'auto' ? 'Desktop tự co theo cửa sổ nhưng không vượt mức này – giảm mức này là cách bớt lag hiệu quả nhất.' : 'Chỉ có tác dụng ở chế độ “Tự động vừa khít” (tab Độ phân giải).';
+  $('#pfCapNote').textContent = scale === 'auto' ? 'Desktop tự co theo cửa sổ nhưng không vượt mức này – giảm mức này là cách bớt lag hiệu quả nhất.' : 'Chỉ có tác dụng ở chế độ “Tự động vừa khít” (mục Hiển thị).';
   sw('#swAdapt', perf.adapt);
   $('#pfFpsT').textContent = perf.fps; $('#pfRes').textContent = resW ? `${resW}×${resH}` : '—';
 }
@@ -1681,7 +1924,7 @@ function connect() {
     clearTimeout(slowT); fails = 0; everConnected = true; mark(2, 'done'); mark(3, 'done');
     setStatus('Đã kết nối', 'ok'); $('#splash').classList.add('hide'); $('#recon').hidden = true;
     api('/api/keymap', {}).catch(() => {}); syncRes().then(() => autoFit(true)); applyFps(); focusRemote();
-    if (!store.get('hinted2', false)) { store.set('hinted2', true); toast('Gõ tiếng Việt: Telex đã bật sẵn · đổi ở tab “Bàn phím”', 5000); }
+    if (!store.get('hinted2', false)) { store.set('hinted2', true); toast('Gõ tiếng Việt: Telex đã bật sẵn · đổi ở mục “Bàn phím”', 5000); }
   });
   rfb.addEventListener('disconnect', () => {
     clearTimeout(slowT); rfb = null; fails++; releaseAll();
@@ -1691,30 +1934,22 @@ function connect() {
   });
   rfb.addEventListener('credentialsrequired', () => rfb.sendCredentials({ password: '' }));
 }
-$('#bRe').onclick = () => { if (rfb) rfb.disconnect(); else { fails = 0; scheduleConnect(0); } };
+function reconnect() { if (rfb) rfb.disconnect(); else { fails = 0; scheduleConnect(0); } }
 $('#errRe').onclick = async () => { if (await loadCore()) { fails = 0; scheduleConnect(0); } };
 
 /* ---------------------------------------------------------------- toàn màn hình */
-let barT = null;
 async function toggleFs() {
   if (!document.fullscreenElement) {
-    try { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } catch (e) {}
+    try { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } catch (e) { toast('Trình duyệt không cho bật toàn màn hình'); }
     try { await navigator.keyboard?.lock?.(['Escape', 'Tab', 'MetaLeft', 'MetaRight', 'AltLeft', 'AltRight', 'KeyW', 'KeyT', 'KeyN']); } catch (e) {}
-    document.body.classList.add('fs');
   } else { try { navigator.keyboard?.unlock?.(); } catch (e) {} try { await document.exitFullscreen(); } catch (e) {} }
-  openPanel(null); focusRemote();
+  closeDock();
 }
-document.addEventListener('fullscreenchange', () => {
-  const on = !!document.fullscreenElement;
-  document.body.classList.toggle('fs', on); if (!on) document.body.classList.remove('bar');
-  $('#bFs').lastElementChild.textContent = on ? 'Thoát' : 'Full Screen';
-});
-$('#bFs').onclick = toggleFs;
-addEventListener('mousemove', e => {
-  if (!document.body.classList.contains('fs')) return;
-  if (e.clientY <= 8) { if (!barT) barT = setTimeout(() => { document.body.classList.add('bar'); barT = null; setTimeout(nudgeAway, 220); }, 180); }
-  else if (e.clientY > 64 && !panelOpen) { clearTimeout(barT); barT = null; document.body.classList.remove('bar'); }
-});
+function paintFs() {
+  const b = $('#dock [data-run="fs"]'); if (!b) return; const on = !!document.fullscreenElement;
+  b.innerHTML = svg(on ? 'min' : 'max') + `<span>${on ? 'Thoát' : 'Toàn màn hình'}</span>`; b.dataset.tip = on ? 'Thoát toàn màn hình' : 'Toàn màn hình';
+}
+document.addEventListener('fullscreenchange', paintFs);
 /* Khi chuột rời màn hình ảo (sang thanh công cụ web / ra ngoài trình duyệt) VNC không còn nhận chuyển động,
    con trỏ từ xa kẹt ở mép -> panel XFCE tự bật mà không tự đóng. Đẩy con trỏ từ xa vào giữa màn hình. */
 let lastEdge = false, awayT = null;
@@ -1741,9 +1976,6 @@ function nudgeAway() {
     clearTimeout(awayT); awayT = setTimeout(nudgeAway, 150);
   });
 })();
-$('#fsbtn').onclick = () => document.body.classList.add('bar');
-$('#fsbtn').ontouchstart = () => document.body.classList.add('bar');
-
 /* ---------------------------------------------------------------- BÀN PHÍM */
 const sink = $('#sink'); let sinkWanted = false;
 const held = new Set();                       // phím giữ (sticky)
@@ -1845,15 +2077,15 @@ sink.addEventListener('keydown', e => {
   }
 });
 sink.addEventListener('blur', () => { composing = false; sinkClear(); });
-$('#bSoft').onclick = () => { sinkWanted = true; sinkClear(); sink.focus({ preventScroll: true }); openPanel(null); toast('Đã bật bàn phím điện thoại'); };
+$('#bSoft').onclick = () => { sinkWanted = true; sinkClear(); sink.focus({ preventScroll: true }); closeDock(); toast('Đã bật bàn phím điện thoại'); };
 
 /* ---------------------------------------------------------------- ĐỘ TRỄ */
 async function ping() {
   if (document.hidden) return; const t = performance.now(), el = $('#lat');
-  try { await fetch('/api/ping', { cache: 'no-store', headers: { 'X-VPS-Src': 'ui' } }); const ms = Math.round(performance.now() - t); el.textContent = ms + ' ms'; el.className = 'lat hide-m ' + (ms < 120 ? 'ok' : ms < 300 ? 'warn' : 'bad');
+  try { await fetch('/api/ping', { cache: 'no-store', headers: { 'X-VPS-Src': 'ui' } }); const ms = Math.round(performance.now() - t); el.textContent = ms + ' ms'; el.className = 'lat ' + (ms < 120 ? 'ok' : ms < 300 ? 'warn' : 'bad'); $('#statMs').textContent = ms;
     const pp = $('#pfPing'); if (pp) { pp.textContent = ms + ' ms'; $('#tPing').className = 'tile ' + (ms < 120 ? 'ok' : ms < 300 ? 'warn' : 'bad'); }
     adaptTick(ms); }
-  catch (e) { el.textContent = 'mất mạng'; el.className = 'lat hide-m bad'; }
+  catch (e) { el.textContent = 'mất mạng'; el.className = 'lat bad'; $('#statMs').textContent = '!'; }
 }
 setInterval(ping, 4000);
 
@@ -1921,24 +2153,27 @@ $('#clipGrant').onclick = async () => { try { await navigator.clipboard.read(); 
 $('#clipToLocal').onclick = async () => { if (!Clip.last) return toast('Chưa có nội dung'); try { await writeLocal(Clip.last); toast('Đã sao chép về máy bạn'); } catch (e) { toast('Trình duyệt chặn ghi clipboard'); } };
 $('#clipFromLocal').onclick = () => pushLocal(true);
 $('#clipSend').onclick = async () => { const t = $('#clipText').value; if (!t) return; const r = await api('/api/clip', { type: 'text', data: t }); if (r.ok) { setLast({ type: 'text', data: t }, 'bạn nhập'); toast('Đã gửi lên clipboard XFCE'); } };
-$('#clipType').onclick = async () => { const t = $('#clipText').value; if (!t) return; openPanel(null); api('/api/keymap', {}).catch(() => {}); await sleep(250); await typeText(t); toast('Đã gõ ' + t.length + ' ký tự'); };
+$('#clipType').onclick = async () => { const t = $('#clipText').value; if (!t) return; closeDock(); api('/api/keymap', {}).catch(() => {}); await sleep(250); await typeText(t); toast('Đã gõ ' + t.length + ' ký tự'); };
 addEventListener('pointerdown', async () => { try { await navigator.clipboard.read(); } catch (e) {} checkPerm(); }, { capture: true, once: true });
 addEventListener('focus', () => { pushLocal(); if (Clip.pending) { const j = Clip.pending; Clip.pending = null; applyRemote(j).catch(() => { Clip.pending = j; }); } });
 setInterval(() => pushLocal(), 600);
 
 /* ---------------------------------------------------------------- TIỆN ÍCH */
-$('#apps').innerHTML = APPS.map(([id, e, t]) => `<button class="chip app" data-a="${id}"><span class="e">${e}</span>${t}</button>`).join('');
-$('#apps').onclick = async e => { const b = e.target.closest('[data-a]'); if (!b) return; await api('/api/launch', { app: b.dataset.a }).catch(() => {}); toast('Đang mở ' + b.textContent.trim()); openPanel(null); };
-$('#bChrome').onclick = () => { api('/api/launch', { app: 'chrome' }).catch(() => {}); toast('Đang mở Google Chrome'); focusRemote(); };
+$('#apps').innerHTML = APPS.map(([id, i, t]) => `<button class="chip app" data-a="${id}">${svg(i)}${t}</button>`).join('');
+async function launch(app, name) {
+  try { const j = await api('/api/launch', { app }); toast(j.ok ? 'Đang mở ' + name : 'Không mở được ' + name); } catch (e) { toast('Lỗi máy chủ'); }
+}
+$('#apps').onclick = e => { const b = e.target.closest('[data-a]'); if (!b) return; launch(b.dataset.a, b.textContent.trim()); closeDock(); };
 const sw = (id, on) => $(id).classList.toggle('on', on);
 async function refreshPanel() { try { const j = await api('/api/panel'); panelHid = !!j.hidden; } catch (e) {} sw('#swPanel', panelHid); sw('#swView', viewOnly); sw('#swKa', keepOn); }
 $('#swView').onclick = () => { viewOnly = !viewOnly; if (rfb) rfb.viewOnly = viewOnly; sw('#swView', viewOnly); toast(viewOnly ? 'Chế độ chỉ xem' : 'Đã bật điều khiển'); };
 $('#swPanel').onclick = async () => { panelHid = !panelHid; sw('#swPanel', panelHid); try { const j = await api('/api/panel', { hidden: panelHid }); panelHid = !!j.hidden; sw('#swPanel', panelHid); } catch (e) {} };
-$('#bShot').onclick = () => { if (!rfb) return; try { const a = document.createElement('a'); a.href = rfb.toDataURL('image/png'); a.download = `xfce-${resW}x${resH}.png`; a.click(); toast('Đã lưu ảnh chụp màn hình'); } catch (e) { toast('Không chụp được'); } };
+function screenshot() { if (!rfb) return; try { const a = document.createElement('a'); a.href = rfb.toDataURL('image/png'); a.download = `xfce-${resW}x${resH}.png`; a.click(); toast('Đã lưu ảnh chụp màn hình'); } catch (e) { toast('Không chụp được'); } }
+$('#bShot').onclick = screenshot;
 $('#bHealth').onclick = async () => { try { await navigator.clipboard.writeText(location.origin + '/api/health'); toast('Đã sao chép link health'); } catch (e) { toast(location.origin + '/api/health', 4000); } };
 $('#bRestart').onclick = async () => {
-  if (!confirm('Khởi động lại phiên XFCE? Các cửa sổ đang mở sẽ bị đóng.')) return;
-  openPanel(null); toast('Đang khởi động lại XFCE…', 4000); await api('/api/session/restart', {}).catch(() => {});
+  holdModal = true; const yes = confirm('Khởi động lại phiên XFCE? Các cửa sổ đang mở sẽ bị đóng.'); holdModal = false; if (!yes) { armIdle(); return; }
+  closeDock(); toast('Đang khởi động lại XFCE…', 4000); await api('/api/session/restart', {}).catch(() => {});
 };
 /* giữ kết nối: ping nền (Worker) + Wake Lock + âm thanh im lặng */
 const Ka = { worker: null, ctx: null, lock: null, ok: true, ms: 0, n: 0 };
@@ -2006,7 +2241,7 @@ function paintExt() {
     `<span>Đã theo dõi: <b>${dur(e.tracking + adv)}</b></span>`;
   $('#extChk').textContent = 'tự kiểm tra mỗi ' + j.every + ' giây' + (j.age != null ? ' · vừa xong ' + dur(j.age + adv) + ' trước' : '');
   const base = (j.public || location.origin), rows = [], tn = j.tunnel;
-  const row = (cls, label, ms, cp, star) => `<div class="xrow ${cls}"><i class="d"></i><code title="${escH(label)}">${escH(label)}${star ? ' ★' : ''}</code><span class="ms">${escH(ms)}</span>${cp ? `<button class="xcp" data-cp="${escH(cp)}">Sao chép</button>` : ''}</div>`;
+  const row = (cls, label, ms, cp, star) => `<div class="xrow ${cls}"><i class="d"></i><code title="${escH(label)}">${escH(label)}${star ? ' (khuyên dùng)' : ''}</code><span class="ms">${escH(ms)}</span>${cp ? `<button class="xcp" data-cp="${escH(cp)}" aria-label="Sao chép">${svg('copy')}</button>` : ''}</div>`;
   let bad = 0;
   if (!j.ready) rows.push(row('warn', 'Đang kiểm tra lần đầu…', '', ''));
   else {
@@ -2020,15 +2255,163 @@ function paintExt() {
   h.className = 'hint' + (bad ? ' bad' : '');
   h.textContent = bad ? `Có ${bad} mục đang lỗi – xem các dòng đỏ ở trên.`
     : !j.public ? 'Chưa có link Cloudflare nên đang dùng địa chỉ hiện tại. Đợi tunnel lên rồi sao chép lại link.'
-    : '★ Dùng /api/keepalive, gọi GET mỗi 5 phút. Link tunnel đổi mỗi lần tunnel chạy lại – nhớ cập nhật ở dịch vụ ping.';
+    : 'Dùng /api/keepalive, gọi GET mỗi 5 phút. Link tunnel đổi mỗi lần tunnel chạy lại – nhớ cập nhật ở dịch vụ ping.';
 }
 $('#extRows').onclick = async ev => {
   const b = ev.target.closest('[data-cp]'); if (!b) return; const u = b.dataset.cp;
   try { await navigator.clipboard.writeText(u); toast('Đã sao chép: ' + u, 3500); } catch (e) { toast(u, 5000); }
 };
 
+/* ---------------------------------------------------------------- ÂM THANH hai chiều */
+const PLAY_WORKLET = `class P extends AudioWorkletProcessor{
+constructor(){super();this.q=[];this.off=0;this.n=0;this.on=false;this.target=.12;this.t=0;
+this.port.onmessage=e=>{const m=e.data;if(m.target!==undefined){this.target=m.target;return}if(m.flush){this.q=[];this.off=0;this.n=0;this.on=false;return}
+this.q.push(m);this.n+=m[0].length;const want=this.target*sampleRate;
+if(this.n>want*2+sampleRate*.15){while(this.q.length>1&&this.n>want){this.n-=this.q[0][0].length-this.off;this.q.shift();this.off=0}}}}
+process(_,outs){const o=outs[0],len=o[0].length;if(!this.on&&this.n>=this.target*sampleRate)this.on=true;
+let i=0;while(this.on&&i<len&&this.q.length){const c=this.q[0],k=Math.min(len-i,c[0].length-this.off);
+for(let ch=0;ch<o.length;ch++)o[ch].set((c[ch]||c[0]).subarray(this.off,this.off+k),i);
+i+=k;this.off+=k;this.n-=k;if(this.off>=c[0].length){this.q.shift();this.off=0}}
+if(this.on&&!this.q.length)this.on=false;
+if(++this.t%190===0)this.port.postMessage(Math.round(this.n/sampleRate*1000));return true}}
+registerProcessor('vps-play',P);`;
+const MIC_WORKLET = `class M extends AudioWorkletProcessor{
+constructor(){super();this.step=sampleRate/16000;this.acc=0;this.sum=0;this.cnt=0;this.buf=new Int16Array(320);this.n=0;this.peak=0}
+process(ins){const c=ins[0]&&ins[0][0];if(!c)return true;
+for(let i=0;i<c.length;i++){this.sum+=c[i];this.cnt++;this.acc++;
+if(this.acc>=this.step){this.acc-=this.step;const v=Math.max(-1,Math.min(1,this.sum/this.cnt));this.sum=0;this.cnt=0;
+this.peak=Math.max(this.peak,Math.abs(v));this.buf[this.n++]=v*32767;
+if(this.n===320){const b=this.buf.buffer;this.port.postMessage({pcm:b,peak:this.peak},[b]);this.buf=new Int16Array(320);this.n=0;this.peak=0}}}return true}}
+registerProcessor('vps-mic',M);`;
+const BUFS = [[60, 'Thấp'], [120, 'Vừa'], [250, 'Cao'], [500, 'Rất cao']];
+const au = Object.assign({ spk: true, vol: 100, buf: 120, spkDev: '', micDev: '' }, store.get('audio1', {}));
+const saveAu = () => store.set('audio1', au);
+const wsUrl = p => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + p;
+const modUrl = src => URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+const Spk = { ctx: null, node: null, gain: null, ws: null, dec: null, codec: '', retry: null, ms: 0, state: 'idle', starting: false, gen: 0, ts: 0, noOpus: false };
+const Mic = { on: false, ctx: null, stream: null, ws: null, gen: 0, err: '' };
+
+async function opusOk() {
+  if (Spk.noOpus || !window.AudioDecoder) return false;
+  try { return (await AudioDecoder.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 })).supported; } catch (e) { return false; }
+}
+async function spkStart() {
+  if (!au.spk || Spk.starting) return;
+  if (Spk.ctx) { if (Spk.ctx.state !== 'running') Spk.ctx.resume().then(paintAudio).catch(() => {}); return; }
+  Spk.starting = true; const gen = ++Spk.gen;
+  try {
+    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    ctx.resume().catch(() => {});
+    await ctx.audioWorklet.addModule(modUrl(PLAY_WORKLET));
+    if (gen !== Spk.gen) { ctx.close(); return; }
+    Spk.ctx = ctx; Spk.node = new AudioWorkletNode(ctx, 'vps-play', { numberOfInputs: 0, outputChannelCount: [2] });
+    Spk.gain = ctx.createGain(); Spk.gain.gain.value = au.vol / 100; Spk.node.connect(Spk.gain).connect(ctx.destination);
+    Spk.node.port.postMessage({ target: au.buf / 1000 }); Spk.node.port.onmessage = e => { Spk.ms = e.data; if (panelOpen === 'audio') paintAudio(); };
+    ctx.onstatechange = paintAudio;
+    if (au.spkDev && ctx.setSinkId) ctx.setSinkId(au.spkDev).catch(() => {});
+    spkConnect(gen);
+  } catch (e) { console.error(e); Spk.state = 'unsupported'; } finally { Spk.starting = false; paintAudio(); }
+}
+async function spkConnect(gen) {
+  if (gen !== Spk.gen) return;
+  const opus = await opusOk(); if (gen !== Spk.gen) return;
+  Spk.codec = opus ? 'opus' : 'pcm'; Spk.ts = 0;
+  if (opus) {
+    Spk.dec = new AudioDecoder({
+      output: d => { try { const ch = []; for (let i = 0; i < 2; i++) { const a = new Float32Array(d.numberOfFrames); d.copyTo(a, { planeIndex: Math.min(i, d.numberOfChannels - 1), format: 'f32-planar' }); ch.push(a); } if (Spk.node) Spk.node.port.postMessage(ch, ch.map(a => a.buffer)); } finally { d.close(); } },
+      error: e => { console.error(e); Spk.noOpus = true; Spk.ws && Spk.ws.close(); }
+    });
+    Spk.dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+  }
+  const ws = new WebSocket(wsUrl('/audio/out?codec=' + Spk.codec)); ws.binaryType = 'arraybuffer'; Spk.ws = ws; Spk.state = 'connecting';
+  ws.onopen = () => { Spk.state = 'on'; paintAudio(); };
+  ws.onmessage = e => {
+    if (typeof e.data === 'string') { try { const j = JSON.parse(e.data); if (j.codec && j.codec !== Spk.codec) { Spk.noOpus = true; ws.close(); } } catch (x) {} return; }
+    if (!Spk.ctx || Spk.ctx.state !== 'running') return;
+    if (Spk.codec === 'opus') {
+      if (Spk.dec && Spk.dec.state === 'configured') { Spk.dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: Spk.ts, data: e.data })); Spk.ts += 20000; }
+    } else {                                   // PCM s16le mono 24 kHz -> 48 kHz
+      const s = new Int16Array(e.data), a = new Float32Array(s.length * 2);
+      for (let i = 0; i < s.length; i++) { const v = s[i] / 32768, n = (i + 1 < s.length ? s[i + 1] : s[i]) / 32768; a[2 * i] = v; a[2 * i + 1] = (v + n) / 2; }
+      Spk.node.port.postMessage([a], [a.buffer]);
+    }
+  };
+  ws.onclose = ev => {
+    if (Spk.dec) { try { Spk.dec.close(); } catch (x) {} Spk.dec = null; }
+    if (gen !== Spk.gen) return;
+    Spk.state = ev.code === 4001 ? 'noserver' : 'connecting'; paintAudio();
+    clearTimeout(Spk.retry); Spk.retry = setTimeout(() => spkConnect(gen), ev.code === 4001 ? 15000 : 2000);
+  };
+}
+function spkStop() {
+  Spk.gen++; clearTimeout(Spk.retry);
+  if (Spk.ws) Spk.ws.close(); if (Spk.ctx) Spk.ctx.close().catch(() => {});
+  Spk.ws = Spk.ctx = Spk.node = Spk.gain = null; Spk.state = 'idle';
+}
+async function micStart() {
+  const gen = ++Mic.gen; Mic.on = true; Mic.err = ''; paintAudio();
+  try {
+    const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 };
+    if (au.micDev) audio.deviceId = { ideal: au.micDev };
+    const stream = await navigator.mediaDevices.getUserMedia({ audio });
+    if (gen !== Mic.gen) { stream.getTracks().forEach(t => t.stop()); return; }
+    Mic.stream = stream;
+    const ctx = new AudioContext(); Mic.ctx = ctx; await ctx.audioWorklet.addModule(modUrl(MIC_WORKLET)); await ctx.resume();
+    if (gen !== Mic.gen) return;
+    const node = new AudioWorkletNode(ctx, 'vps-mic', { numberOfOutputs: 0 });
+    ctx.createMediaStreamSource(stream).connect(node);
+    const ws = new WebSocket(wsUrl('/audio/in')); ws.binaryType = 'arraybuffer'; Mic.ws = ws;
+    node.port.onmessage = e => { if (ws.readyState === 1 && ws.bufferedAmount < 32000) ws.send(e.data.pcm); $('#micLv').style.width = Math.min(100, Math.sqrt(e.data.peak) * 100) + '%'; };
+    ws.onclose = ev => { if (gen === Mic.gen) micStop(ev.code === 4001 ? 'Máy chủ chưa có âm thanh' : 'Mất kết nối micro'); };
+    stream.getAudioTracks()[0].onended = () => { if (gen === Mic.gen) micStop('Thiết bị thu đã ngắt'); };
+    listDevices(); paintAudio();
+  } catch (e) { if (gen === Mic.gen) micStop(e.name === 'NotAllowedError' ? 'Trình duyệt chưa cho phép dùng micro' : 'Không mở được micro'); }
+}
+function micStop(err) {
+  Mic.gen++; Mic.on = false; Mic.err = err || '';
+  if (Mic.stream) Mic.stream.getTracks().forEach(t => t.stop());
+  if (Mic.ws) Mic.ws.close(); if (Mic.ctx) Mic.ctx.close().catch(() => {});
+  Mic.stream = Mic.ws = Mic.ctx = null; $('#micLv').style.width = '0'; if (err) toast(err, 3500); paintAudio();
+}
+function paintAudio() {
+  sw('#swSpk', au.spk); sw('#swMic', Mic.on);
+  const v = $('#vol'); v.value = au.vol; $('#volv').textContent = au.vol + '%'; fillRange(v);
+  $('#auBuf').innerHTML = BUFS.map(([n, t]) => `<button class="${n === au.buf ? 'on' : ''}" data-b="${n}">${t}<small>${n} ms</small></button>`).join('');
+  $('#spkState').textContent = !au.spk ? 'Đang tắt' : Spk.state === 'unsupported' ? 'Trình duyệt không hỗ trợ' : Spk.state === 'noserver' ? 'Máy chủ chưa có âm thanh' : !Spk.ctx || Spk.ctx.state !== 'running' ? 'Bấm vào trang để bắt đầu phát' : Spk.state === 'on' ? `Đang phát từ desktop · đệm ${Spk.ms} ms` : 'Đang kết nối…';
+  $('#micState').textContent = Mic.on ? (Mic.ws && Mic.ws.readyState === 1 ? 'Đang gửi tiếng lên desktop' : 'Đang mở…') : Mic.err || 'Đang tắt';
+  $('#auFmt').textContent = Spk.codec === 'opus' ? 'Opus 48 kHz stereo' : Spk.codec === 'pcm' ? 'PCM 24 kHz mono' : '—';
+}
+async function listDevices() {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  let list = []; try { list = await navigator.mediaDevices.enumerateDevices(); } catch (e) { return; }
+  const fill = (sel, kind, cur, name) => { const d = list.filter(x => x.kind === kind && x.deviceId && x.deviceId !== 'default'); $(sel).innerHTML = '<option value="">Mặc định của máy bạn</option>' + d.map((x, n) => `<option value="${escH(x.deviceId)}">${escH(x.label || name + ' ' + (n + 1))}</option>`).join(''); $(sel).value = d.some(x => x.deviceId === cur) ? cur : ''; };
+  fill('#micDev', 'audioinput', au.micDev, 'Micro');
+  $('#sinkBlk').hidden = !('setSinkId' in AudioContext.prototype); fill('#spkDev', 'audiooutput', au.spkDev, 'Loa');
+}
+$('#swSpk').onclick = () => { au.spk = !au.spk; saveAu(); if (au.spk) spkStart(); else spkStop(); paintAudio(); };
+$('#swMic').onclick = () => { if (Mic.on) micStop(); else if (navigator.mediaDevices?.getUserMedia) micStart(); else toast('Cần mở bằng HTTPS để dùng micro'); };
+$('#vol').oninput = e => { au.vol = +e.target.value; saveAu(); if (Spk.gain) Spk.gain.gain.value = au.vol / 100; paintAudio(); };
+$('#auBuf').onclick = e => { const b = e.target.closest('[data-b]'); if (!b) return; au.buf = +b.dataset.b; saveAu(); if (Spk.node) { Spk.node.port.postMessage({ target: au.buf / 1000 }); Spk.node.port.postMessage({ flush: true }); } paintAudio(); };
+$('#spkDev').onchange = e => { au.spkDev = e.target.value; saveAu(); if (Spk.ctx?.setSinkId) Spk.ctx.setSinkId(au.spkDev).catch(() => toast('Không đổi được thiết bị phát')); };
+$('#micDev').onchange = e => { au.micDev = e.target.value; saveAu(); if (Mic.on) { micStop(); micStart(); } };
+$('#bMixer').onclick = () => launch('mixer', 'bộ trộn âm thanh');
+navigator.mediaDevices?.addEventListener?.('devicechange', listDevices);
+// trình duyệt chỉ cho phát tiếng sau một thao tác của người dùng
+addEventListener('pointerdown', () => spkStart(), true);
+addEventListener('keydown', () => spkStart(), true);
+
+async function paintSys() {
+  try {
+    const j = await api('/api/system'), g = j.gpu || {};
+    $('#gpuName').textContent = g.name || 'Không phát hiện GPU';
+    $('#gpuMode').textContent = g.active ? (g.session ? 'GPU (VirtualGL) cho cả phiên' : 'GPU (VirtualGL) cho Chrome và ứng dụng mở từ đây') : 'CPU (dựng hình phần mềm)';
+    $('#gpuNote').textContent = g.active ? 'GPU tăng tốc OpenGL trong ứng dụng; việc nén hình VNC vẫn chạy trên CPU.' + (g.renderer ? ' Renderer: ' + g.renderer : '') : (g.reason || '');
+    $('#auSrv').textContent = j.audio?.ok ? 'PulseAudio đang chạy' : 'Chưa chạy (xem bash vps.sh logs)';
+  } catch (e) { $('#gpuName').textContent = 'Không đọc được trạng thái'; }
+}
+
 /* ---------------------------------------------------------------- khởi động */
-paintRes(); paintPerf(); paintIme(); paintClip(); checkPerm(); ping(); pollRemote(); sw('#swKa', keepOn); if (keepOn) kaStart();
+applyUi(); paintAudio(); paintRes(); paintPerf(); paintIme(); paintClip(); checkPerm(); ping(); pollRemote(); sw('#swKa', keepOn); if (keepOn) kaStart();
 if (await loadCore()) connect();
 </script>
 </body>
@@ -2176,6 +2559,8 @@ load_env() {
   local j; j="$(command -v java 2>/dev/null)" && export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$j")")")"
   export GRADLE_USER_HOME="$HOME/.gradle"
   export VPS_CHROME="$ROOT/bin/chrome"
+  export PULSE_SERVER="unix:$RUN/pulse.sock"
+  export VPS_RUN="$RUN" VPS_GPURUN="$ROOT/bin/gpurun" VPS_DESKTOP="$ROOT/bin/start-desktop"
   export VPS_WEB="$ROOT/noVNC" VPS_PORT="$WEB_PORT" VPS_VNC_PORT="$VNC_PORT" VPS_LOG="$LOG"
   mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$HOME/Desktop" "$HOME/Downloads"
 }
@@ -2264,8 +2649,13 @@ write_user_files() {
   cat > "$ROOT/bin/chrome" <<EOF
 #!/usr/bin/env bash
 unset XMODIFIERS GTK_IM_MODULE QT_IM_MODULE
-exec google-chrome-stable --no-sandbox --disable-gpu --disable-dev-shm-usage \\
-  --no-first-run --no-default-browser-check --password-store=basic "\$@"
+if [ -s "$RUN/gpu.dev" ]; then
+  GPU_FLAGS="--ignore-gpu-blocklist --use-gl=angle --use-angle=gl-egl --disable-gpu-sandbox"
+else
+  GPU_FLAGS="--disable-gpu"
+fi
+exec "$ROOT/bin/gpurun" google-chrome-stable --no-sandbox \$GPU_FLAGS --disable-dev-shm-usage \\
+  --no-first-run --no-default-browser-check --password-store=basic \${VPS_CHROME_FLAGS:-} "\$@"
 EOF
   chmod +x "$ROOT/bin/chrome"
 
@@ -2328,6 +2718,7 @@ detach() { local n="$1"; shift; ( setsid nohup "$@" >>"$LOG/$n.log" 2>&1 < /dev/
 
 xvnc_ready() { xset q >/dev/null 2>&1; }
 xfce_ready() { is_up "[x]fce4-session"; }
+xfce_gpu_ready() { is_up "[x]fce4-session" && is_up "[x]fwm4"; }
 web_ready()  { curl -fs -m 2 -o /dev/null "http://127.0.0.1:$WEB_PORT/"; }
 tunnel_url() { grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG/cloudflared.log" 2>/dev/null | head -1; }
 tunnel_ready() { [ -n "$(tunnel_url)" ]; }
@@ -2338,7 +2729,7 @@ link_ok() {
 
 start_xvnc() {
   if is_up "[X]vnc.* :$DNUM "; then ok "Màn hình ảo TigerVNC ${c_dim}(đã chạy sẵn)${c_0}"; return 0; fi
-  rm -f "/tmp/.X${DNUM}-lock" "/tmp/.X11-unix/X${DNUM}"
+  rm -f "/tmp/.X${DNUM}-lock" "/tmp/.X11-unix/X${DNUM}" "$RUN/gpu.json"   # màn hình mới -> dò lại GPU
   detach xvnc Xvnc ":$DNUM" -geometry "$GEOMETRY" -depth 24 -dpi 96 \
     -rfbport "$VNC_PORT" -localhost -SecurityTypes None -AlwaysShared -ac \
     -desktop "XFCE" -FrameRate 60
@@ -2348,6 +2739,148 @@ start_xvnc() {
     ok "Màn hình ảo TigerVNC  ${c_dim}:$DNUM · $GEOMETRY${c_0}"
   else
     warn "Xvnc chưa lên – xem $LOG/xvnc.log"; return 1
+  fi
+}
+
+# -----------------------------------------------------------------------------
+#  GPU: phát hiện mỗi lần boot -> VirtualGL (EGL) -> kiểm chứng -> không được thì dùng CPU
+#  Tắt hẳn: VPS_GPU=off bash vps.sh restart
+# -----------------------------------------------------------------------------
+VGL_BIN=/opt/VirtualGL/bin
+
+gpu_name() {
+  local n=""
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    n="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
+    nvidia-smi -L >/dev/null 2>&1 || n=""
+  fi
+  if [ -z "$n" ] && compgen -G "/dev/dri/renderD*" >/dev/null; then n="GPU (/dev/dri)"; fi
+  echo "$n"
+}
+
+gpu_save() {   # active(0/1) tên renderer lý_do session(0/1)
+  "$PYBIN" - "$RUN/gpu.json" "$@" <<'PY' || true
+import json, sys
+p, active, name, renderer, reason, session = sys.argv[1:7]
+json.dump({"active": active == "1", "name": name, "renderer": renderer, "reason": reason,
+           "session": session == "1"}, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+}
+
+dl_virtualgl() {
+  local arch; arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+  local deb="$ROOT/.virtualgl.deb"
+  curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --progress-bar -o "$deb" \
+    "https://github.com/VirtualGL/virtualgl/releases/download/${VGL_VER}/virtualgl_${VGL_VER}_${arch}.deb" || return 1
+  apt_do install -y --no-install-recommends libegl1 libgl1 libglu1-mesa libxv1 libxtst6 "$deb" || return 1
+  rm -f "$deb"
+  [ -x "$VGL_BIN/vglrun" ]
+}
+
+# NVIDIA trong container thường thiếu thư viện EGL hoặc file khai báo cho libglvnd
+prepare_nvidia_egl() {
+  command -v nvidia-smi >/dev/null 2>&1 || return 0
+  local drv pkg
+  if ! ldconfig -p | grep -q 'libEGL_nvidia\.so' && ! compgen -G "/usr/lib64-nvidia/libEGL_nvidia.so*" >/dev/null; then
+    drv="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)"
+    pkg="libnvidia-gl-${drv%%.*}"
+    # chỉ cài khi apt có đúng phiên bản driver đang chạy, tránh làm hỏng CUDA
+    local ver; ver="$(apt-cache madison "$pkg" 2>/dev/null | awk -v d="$drv" 'index($3, d "-") == 1 {print $3; exit}')"
+    [ -n "$ver" ] && apt_do install -y --no-install-recommends "$pkg=$ver"
+  fi
+  if ! grep -qs 'libEGL_nvidia' /usr/share/glvnd/egl_vendor.d/*.json /etc/glvnd/egl_vendor.d/*.json; then
+    $SUDO mkdir -p /usr/share/glvnd/egl_vendor.d
+    echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}' \
+      | $SUDO tee /usr/share/glvnd/egl_vendor.d/10_nvidia.json >/dev/null
+  fi
+}
+
+# Cần Xvnc đang chạy. Chỉ chạy một lần mỗi lần boot màn hình ảo.
+detect_gpu() {
+  [ -s "$RUN/gpu.json" ] && return 0
+  rm -f "$RUN/gpu.dev" "$RUN/gpu.nosession"
+  local name dev out r reason="Không phát hiện GPU, dựng hình bằng CPU."
+  name="$(gpu_name)"
+  if [ "${VPS_GPU:-auto}" = off ]; then
+    gpu_save 0 "$name" "" "Đã tắt bằng VPS_GPU=off." 0; info "GPU: đã tắt theo VPS_GPU=off"; return 0
+  fi
+  if [ -z "$name" ]; then
+    gpu_save 0 "" "" "$reason" 0; ok "Không thấy GPU ${c_dim}→ dùng CPU${c_0}"; return 0
+  fi
+  info "Phát hiện GPU: ${c_bold}$name${c_0}"
+  if [ ! -x "$VGL_BIN/vglrun" ] && ! run_task "Đang cài VirtualGL $VGL_VER" "virtualgl" dl_virtualgl; then
+    gpu_save 0 "$name" "" "Không cài được VirtualGL (xem virtualgl.log)." 0; warn "Không cài được VirtualGL → dùng CPU"; return 0
+  fi
+  run_task "Đang chuẩn bị thư viện EGL" "egl" prepare_nvidia_egl || true
+  : > "$LOG/gpu.log"
+  for dev in egl0 egl1 /dev/dri/card0 /dev/dri/card1; do
+    case "$dev" in /dev/*) [ -e "$dev" ] || continue;; esac
+    out="$(timeout 20 "$VGL_BIN/vglrun" -d "$dev" "$VGL_BIN/glxinfo" 2>&1)"
+    { echo "=== $dev"; echo "$out" | grep -iE 'renderer|vendor|error|\[VGL\]'; } >>"$LOG/gpu.log"
+    r="$(echo "$out" | sed -n 's/^OpenGL renderer string: *//p' | head -1)"
+    if [ -n "$r" ] && ! echo "$r" | grep -qiE 'llvmpipe|softpipe|swrast|swiftshader|software'; then
+      echo "$dev" > "$RUN/gpu.dev"
+      gpu_save 1 "$name" "$r" "" 0
+      ok "Dựng hình bằng GPU  ${c_dim}$r · $dev${c_0}"; return 0
+    fi
+  done
+  gpu_save 0 "$name" "" "Có GPU nhưng OpenGL/EGL không dùng được (xem gpu.log)." 0
+  warn "Có GPU nhưng không khởi tạo được EGL → dùng CPU. Xem: $LOG/gpu.log"
+}
+
+mark_gpu_session() {   # 1 = cả phiên XFCE chạy qua VirtualGL
+  "$PYBIN" - "$RUN/gpu.json" "$1" <<'PY' || true
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, encoding="utf-8"))
+d["session"] = sys.argv[2] == "1"
+json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+}
+
+# Các script phụ: đọc trạng thái GPU lúc CHẠY nên luôn đúng sau mỗi lần boot
+write_gpu_wrappers() {
+  cat > "$ROOT/bin/gpurun" <<EOF
+#!/bin/sh
+# Chạy lệnh qua VirtualGL nếu GPU dùng được; nếu không thì chạy thường.
+case "\${LD_PRELOAD:-}" in *vglfaker*) exec "\$@";; esac
+if [ -s "$RUN/gpu.dev" ]; then exec $VGL_BIN/vglrun -d "\$(cat "$RUN/gpu.dev")" "\$@"; fi
+exec "\$@"
+EOF
+  cat > "$ROOT/bin/start-desktop" <<EOF
+#!/bin/sh
+if [ -e "$RUN/gpu.nosession" ]; then exec startxfce4; fi
+exec "$ROOT/bin/gpurun" startxfce4
+EOF
+  chmod +x "$ROOT/bin/gpurun" "$ROOT/bin/start-desktop"
+}
+
+# -----------------------------------------------------------------------------
+#  Âm thanh: PulseAudio riêng của desktop (loa ảo + micro ảo)
+# -----------------------------------------------------------------------------
+audio_ready() { pactl info >/dev/null 2>&1; }
+
+start_audio() {
+  if ! command -v pulseaudio >/dev/null 2>&1; then
+    warn "Chưa có PulseAudio → không có âm thanh. Thử: bash vps.sh reinstall"; return 0
+  fi
+  if audio_ready; then ok "Âm thanh PulseAudio ${c_dim}(đã chạy sẵn)${c_0}"; return 0; fi
+  pkill -f "[p]ulseaudio.*$ROOT/pulse.pa" 2>/dev/null || true
+  rm -f "$RUN/pulse.sock"
+  cat > "$ROOT/pulse.pa" <<EOF
+load-module module-native-protocol-unix socket=$RUN/pulse.sock auth-anonymous=1
+load-module module-null-sink sink_name=vps_speaker rate=48000 sink_properties=device.description=VPS-Speaker
+load-module module-null-sink sink_name=vps_mic_sink rate=48000 sink_properties=device.description=VPS-Mic-Input
+load-module module-remap-source source_name=vps_mic master=vps_mic_sink.monitor source_properties=device.description=VPS-Mic
+set-default-sink vps_speaker
+set-default-source vps_mic
+EOF
+  detach pulse env -u PULSE_SERVER pulseaudio -n -F "$ROOT/pulse.pa" --daemonize=no \
+    --exit-idle-time=-1 --use-pid-file=no
+  if wait_for "Đang bật âm thanh" 15 "" audio_ready; then
+    ok "Âm thanh PulseAudio  ${c_dim}loa ảo + micro ảo${c_0}"
+  else
+    warn "PulseAudio chưa lên – xem $LOG/pulse.log (desktop vẫn chạy, chỉ thiếu tiếng)"
   fi
 }
 
@@ -2366,7 +2899,19 @@ start_xfce() {
   # Dự phòng: bật xfconfd nếu D-Bus activation không tự lên
   local xc; xc="$(find /usr/lib /usr/libexec -maxdepth 4 -name xfconfd -type f 2>/dev/null | head -1)"
   if [ -n "$xc" ] && ! is_up "[x]fconfd"; then detach xfconfd "$xc"; sleep 1; fi
-  detach xfce startxfce4
+  write_gpu_wrappers
+  detach xfce "$ROOT/bin/start-desktop"
+  if [ -s "$RUN/gpu.dev" ] && [ ! -e "$RUN/gpu.nosession" ]; then
+    if wait_for "Đang nạp desktop XFCE trên GPU" 30 "" xfce_gpu_ready && sleep 4 && xfce_gpu_ready; then
+      mark_gpu_session 1; ok "Desktop XFCE  ${c_dim}(VirtualGL)${c_0}"; return 0
+    fi
+    warn "XFCE không ổn định qua VirtualGL → chạy lại phiên thường (Chrome vẫn dùng GPU)."
+    touch "$RUN/gpu.nosession"; mark_gpu_session 0
+    local p
+    for p in "[x]fce4-session" "[x]fce4-panel" "[x]fwm4" "[x]fdesktop"; do pkill -f "$p" 2>/dev/null || true; done
+    sleep 2
+    detach xfce "$ROOT/bin/start-desktop"
+  fi
   if wait_for "Đang nạp desktop XFCE" 40 "Thường 5–15 giây." xfce_ready; then
     ok "Desktop XFCE  ${c_dim}($(fmt_time "$WAITED"))${c_0}"
   else
@@ -2426,8 +2971,8 @@ show_url() {
   echo
   echo "  ${c_dim}• Không cần mật khẩu · link đổi mỗi khi tunnel chạy lại${c_0}"
   echo "  ${c_dim}• Link để dịch vụ ngoài ping giữ hoạt động: ${c_0}${c_b}$u/api/keepalive${c_0}"
-  echo "  ${c_dim}• Thanh trên cùng: Độ phân giải · Clipboard · Bàn phím · Tiện ích · Full Screen${c_0}"
-  echo "  ${c_dim}• Gõ tiếng Việt: Telex bật sẵn, đổi VNI/OS ở tab Bàn phím${c_0}"
+  echo "  ${c_dim}• Thanh công cụ: bấm tay kéo ở mép PHẢI (Ctrl+Alt+M) · đổi vị trí trong Tùy biến${c_0}"
+  echo "  ${c_dim}• Gõ tiếng Việt: Telex bật sẵn, đổi VNI/OS ở mục Bàn phím${c_0}"
   echo "  ${c_dim}• Xem lại link: bash vps.sh url   ·   Tắt: bash vps.sh stop${c_0}"
   echo "${c_g}${RULE}${c_0}"
 }
@@ -2436,7 +2981,10 @@ ensure_services() {
   pkill -f "bin/fcitx5" 2>/dev/null || true     # dọn bộ gõ cũ nếu còn sót
   pkill -f "[p]lank" 2>/dev/null || true        # dọn dock Plank của bản Yaru nếu còn sót
   start_xvnc || return 1
+  write_gpu_wrappers
+  detect_gpu
   start_dbus || return 1
+  start_audio
   start_xfce
   start_web
 }
@@ -2445,18 +2993,18 @@ ensure_all() { ensure_services || return 1; start_tunnel; }
 
 stop_all() {
   local p
-  for p in "[c]loudflared.*--url" "$ROOT/server.py" "[p]lank" "[x]fce4-session" "[x]fconfd" "bin/fcitx5" "[d]bus-daemon.*$RUN/bus" "[X]vnc.* :$DNUM "; do
+  for p in "[c]loudflared.*--url" "$ROOT/server.py" "[p]lank" "[x]fce4-session" "[x]fconfd" "[p]ulseaudio.*$ROOT/pulse.pa" "bin/fcitx5" "[d]bus-daemon.*$RUN/bus" "[X]vnc.* :$DNUM "; do
     pkill -f -- "$p" 2>/dev/null || true
   done
   sleep 1
-  rm -f "/tmp/.X${DNUM}-lock" "/tmp/.X11-unix/X${DNUM}" "$RUN/bus" "$RUN/server.sum"
+  rm -f "/tmp/.X${DNUM}-lock" "/tmp/.X11-unix/X${DNUM}" "$RUN/bus" "$RUN/server.sum" "$RUN/pulse.sock" "$RUN/gpu.json" "$RUN/gpu.dev" "$RUN/gpu.nosession"
 }
 
 status() {
   local n
   echo
   echo "  ${c_bold}Trạng thái dịch vụ${c_0}"
-  for n in "Màn hình ảo (Xvnc)|[X]vnc.* :$DNUM " "D-Bus|[d]bus-daemon.*$RUN/bus" "Desktop XFCE|[x]fce4-session" "Web + clipboard|$ROOT/server.py" "Cloudflare tunnel|[c]loudflared.*--url"; do
+  for n in "Màn hình ảo (Xvnc)|[X]vnc.* :$DNUM " "D-Bus|[d]bus-daemon.*$RUN/bus" "Desktop XFCE|[x]fce4-session" "Âm thanh (PulseAudio)|[p]ulseaudio.*$ROOT/pulse.pa" "Web + clipboard|$ROOT/server.py" "Cloudflare tunnel|[c]loudflared.*--url"; do
     if is_up "${n#*|}"; then echo "  ${c_g}●${c_0} ${n%%|*}  ${c_dim}đang chạy${c_0}"; else echo "  ${c_r}○${c_0} ${n%%|*}  ${c_dim}đã tắt${c_0}"; fi
   done
   show_url || true
@@ -2504,6 +3052,8 @@ case "$cmd" in
     pkill -f "$ROOT/server.py" 2>/dev/null || true
     rm -rf "$ROOT/noVNC/core" "$ROOT/noVNC/vendor" "$ROOT/noVNC/vnc.html"
     info "Đã xóa lõi noVNC cũ – sẽ tải lại ngay bên dưới." ;;
+  gpu)
+    cat "$RUN/gpu.json" 2>/dev/null; echo; cat "$LOG/gpu.log" 2>/dev/null; exit 0 ;;
   reinstall)
     rm -f "$ENV_STAMP" ;;
   url|status)
@@ -2512,7 +3062,7 @@ case "$cmd" in
   restart)
     env_ready && { load_env; stop_all; } ;;
   start|"") ;;
-  *) die "Lệnh không hợp lệ: $cmd (start|stop|restart|status|url|logs|update-chrome|fix-novnc|reinstall)" ;;
+  *) die "Lệnh không hợp lệ: $cmd (start|stop|restart|status|url|logs|gpu|update-chrome|fix-novnc|reinstall)" ;;
 esac
 
 # Nếu đang chạy bản Yaru/Plank cũ (chưa áp XFCE thuần) thì tắt trước để nạp cấu hình sạch
