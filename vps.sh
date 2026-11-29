@@ -77,6 +77,9 @@ APT_PKGS=(
   xfce4-taskmanager tumbler mousepad
 )
 
+# Gói tùy chọn (vncconfig để đổi FPS lúc chạy) - thiếu cũng không sao
+OPT_PKGS=(tigervnc-tools tigervnc-common)
+
 apt_do() { $SUDO env DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
 
 # Chỉ cài gói CÒN THIẾU, không nâng cấp gói đã có (tránh đụng git/curl... có sẵn trong sandbox)
@@ -91,6 +94,9 @@ install_packages() {
     echo "Cài ${#missing[@]} gói: ${missing[*]}"
     apt_do install -y --no-install-recommends --no-upgrade "${missing[@]}" || return 1
   fi
+  for p in "${OPT_PKGS[@]}"; do
+    dpkg -s "$p" >/dev/null 2>&1 || apt_do install -y --no-install-recommends --no-upgrade "$p" || true
+  done
   # JDK: ưu tiên 21, không có thì 17
   if ! command -v javac >/dev/null 2>&1; then
     apt_do install -y --no-install-recommends --no-upgrade openjdk-21-jdk \
@@ -347,6 +353,18 @@ def xr_info():
     return {"output": name, "width": w, "height": h, "raw": out}
 
 
+custom_modes = set()
+
+
+def drop_modes(out, keep=None):
+    for m in list(custom_modes):
+        if m == keep:
+            continue
+        run(["xrandr", "--delmode", out, m])
+        run(["xrandr", "--rmmode", m])
+        custom_modes.discard(m)
+
+
 def set_res(w, h):
     w = max(640, min(3840, w // 2 * 2))
     h = max(480, min(2160, h // 2 * 2))
@@ -356,6 +374,7 @@ def set_res(w, h):
     out = info["output"]
     if re.search(r"^\s+%dx%d\s" % (w, h), info["raw"], re.M):
         run(["xrandr", "--output", out, "--mode", "%dx%d" % (w, h)])
+        drop_modes(out)
     else:
         hs = w + (w * 6 // 100) // 8 * 8
         he = hs + (w * 10 // 100) // 8 * 8
@@ -367,7 +386,39 @@ def set_res(w, h):
              str(h), str(vs), str(ve), str(vt), "-hsync", "+vsync"])
         run(["xrandr", "--addmode", out, name])
         run(["xrandr", "--output", out, "--mode", name])
+        custom_modes.add(name)
+        drop_modes(out, keep=name)
     return xr_info()
+
+
+def perf_set(fps):
+    fps = max(5, min(120, int(fps)))
+    for exe in ("vncconfig", "tigervncconfig"):
+        rc, _ = run([exe, "-set", "FrameRate=%d" % fps], timeout=5)
+        if rc == 0:
+            return True
+    return False
+
+
+def perf_get():
+    for exe in ("vncconfig", "tigervncconfig"):
+        rc, out = run([exe, "-get", "FrameRate"], timeout=5)
+        m = re.search(r"(\d+)", out or "")
+        if rc == 0 and m:
+            return int(m.group(1))
+    return None
+
+
+async def api_perf(request):
+    if request.method == "POST":
+        try:
+            j = await request.json()
+            ok = await asyncio.to_thread(perf_set, int(j["fps"]))
+        except Exception:
+            return web.json_response({"ok": False}, status=400)
+        return web.json_response({"ok": ok})
+    fps = await asyncio.to_thread(perf_get)
+    return web.json_response({"ok": fps is not None, "fps": fps})
 
 
 async def api_display(request):
@@ -385,14 +436,24 @@ async def api_display(request):
     return web.json_response({"ok": True, "width": info["width"], "height": info["height"]})
 
 
+def panel_ids():
+    rc, out = run(["xfconf-query", "-c", "xfce4-panel", "-p", "/panels"], timeout=4)
+    ids = [int(x) for x in re.findall(r"^\d+$", out, re.M)] if rc == 0 else []
+    return ids or [1]
+
+
 def panel_get():
-    rc, out = run(["xfconf-query", "-c", "xfce4-panel", "-p", "/panels/panel-1/autohide-behavior"], timeout=4)
-    return rc == 0 and out.strip() == "2"
+    for i in panel_ids():
+        rc, out = run(["xfconf-query", "-c", "xfce4-panel", "-p", "/panels/panel-%d/autohide-behavior" % i], timeout=4)
+        if not (rc == 0 and out.strip() == "2"):
+            return False
+    return True
 
 
 def panel_set(hidden):
-    run(["xfconf-query", "-c", "xfce4-panel", "-p", "/panels/panel-1/autohide-behavior",
-         "-n", "-t", "int", "-s", "2" if hidden else "0"], timeout=4)
+    for i in panel_ids():
+        run(["xfconf-query", "-c", "xfce4-panel", "-p", "/panels/panel-%d/autohide-behavior" % i,
+             "-n", "-t", "int", "-s", "2" if hidden else "0"], timeout=4)
     return panel_get()
 
 
@@ -649,6 +710,8 @@ def main():
     r.add_get("/api/clip/poll", api_poll)
     r.add_post("/api/clip", api_set)
     r.add_post("/api/keymap", api_keymap)
+    r.add_get("/api/perf", api_perf)
+    r.add_post("/api/perf", api_perf)
     r.add_get("/api/display", api_display)
     r.add_post("/api/display", api_display)
     r.add_get("/api/panel", api_panel)
@@ -789,6 +852,42 @@ body.fs #recon{top:10px}
 #fsbtn{position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:29;width:60px;height:6px;border-radius:0 0 6px 6px;background:rgba(233,84,32,.55);display:none}
 body.fs #fsbtn{display:block}body.fs.bar #fsbtn{display:none}
 
+/* ---------- làm đẹp bảng cài đặt ---------- */
+.panel{width:460px;padding:18px;border-radius:18px;background:linear-gradient(180deg,rgba(25,32,50,.97),rgba(14,19,32,.97));
+ -webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border:1px solid rgba(71,85,105,.55);
+ box-shadow:0 30px 80px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.05);scrollbar-width:thin;scrollbar-color:#334155 transparent}
+.panel::-webkit-scrollbar{width:8px}.panel::-webkit-scrollbar-thumb{background:#334155;border-radius:99px}
+.ph{padding-bottom:14px;margin-bottom:14px}
+.ph h2{gap:10px;font-size:15px}
+.ph h2 svg{width:30px;height:30px;padding:7px;border-radius:9px;background:linear-gradient(135deg,rgba(233,84,32,.28),rgba(233,84,32,.08));
+ border:1px solid rgba(233,84,32,.35);color:#ff8a5c}
+.lnk{padding:5px 10px;border-radius:8px;border:1px solid var(--line);background:rgba(15,23,42,.6)}.lnk:hover{background:#1e293b}
+.panel .blk{padding:13px;border-radius:14px;background:rgba(2,6,23,.38);border:1px solid rgba(51,65,85,.5);margin-bottom:12px}
+.panel .blk:last-child{margin-bottom:0}
+.lab{margin:0 0 10px;font:600 10.5px var(--fd);letter-spacing:.08em;text-transform:uppercase;color:#8da2c0}
+.lab em{font-style:normal;margin-left:8px;padding:1px 7px;border-radius:99px;background:rgba(233,84,32,.16);color:#ffa27d;letter-spacing:0;text-transform:none;font-weight:600}
+.opt,.tog,.chip{transition:border-color .15s,background .15s,box-shadow .15s,transform .1s}
+.opt:hover,.chip:hover{border-color:#475569}.chip:active,.opt:active,.seg button:active{transform:scale(.98)}
+.opt.on,.chip.on{box-shadow:0 0 0 1px rgba(233,84,32,.45) inset,0 6px 18px rgba(233,84,32,.12)}
+.panel .tog{background:rgba(15,23,42,.55)}
+.hint{margin-top:8px;font-size:11.5px;line-height:1.45;color:var(--mut)}.hint.bad{color:#fda4af}.hint.ok{color:#86efac}
+.seg{display:flex;gap:3px;padding:3px;border-radius:12px;background:rgba(2,6,23,.7);border:1px solid var(--line)}
+.seg button{flex:1;min-width:0;padding:8px 4px;border:0;border-radius:9px;background:transparent;color:var(--mut);font:600 12.5px var(--fm);transition:.15s;text-align:center;line-height:1.15}
+.seg button:hover{color:#fff;background:rgba(51,65,85,.35)}
+.seg button.on{background:linear-gradient(180deg,#f06a37,var(--acc2));color:#fff;box-shadow:0 5px 16px rgba(233,84,32,.38)}
+.seg button small{display:block;margin-top:2px;font:500 9.5px var(--fs);opacity:.75}
+.rng-row{display:flex;align-items:center;gap:12px}
+input.rng{-webkit-appearance:none;appearance:none;flex:1;height:6px;border-radius:99px;outline:none;cursor:pointer;
+ background:linear-gradient(90deg,var(--acc) var(--p,50%),#243049 var(--p,50%))}
+input.rng::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#fff;border:4px solid var(--acc);box-shadow:0 3px 10px rgba(0,0,0,.55)}
+input.rng::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#fff;border:4px solid var(--acc);box-shadow:0 3px 10px rgba(0,0,0,.55)}
+.rng-val{min-width:30px;padding:4px 7px;text-align:center;border-radius:8px;background:#1e293b;border:1px solid var(--line);font:600 12.5px var(--fm);color:#fff}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px}
+.tile{padding:11px 6px;border-radius:13px;text-align:center;background:linear-gradient(180deg,rgba(30,41,59,.6),rgba(15,23,42,.6));border:1px solid var(--line)}
+.tile b{display:block;font:700 17px var(--fd);color:#fff;white-space:nowrap}
+.tile span{display:block;margin-top:2px;font-size:10px;letter-spacing:.07em;text-transform:uppercase;color:var(--mut)}
+.tile.ok b{color:var(--ok)}.tile.warn b{color:var(--warn)}.tile.bad b{color:var(--bad)}
+
 @media(max-width:700px){
  .brand~.sl,.mono,.hide-m,.tb .t{display:none}
  .tb{padding:7px 9px}
@@ -811,6 +910,7 @@ body.fs #fsbtn{display:block}body.fs.bar #fsbtn{display:none}
   </div>
   <nav>
     <button class="tb" data-tab="res"><svg class="i a" data-i="monitor"></svg><span class="t">Độ phân giải</span></button>
+    <button class="tb" data-tab="perf"><svg class="i" data-i="gauge" style="color:#fbbf24"></svg><span class="t">Hiệu năng</span></button>
     <button class="tb" data-tab="clip"><svg class="i g" data-i="clip"></svg><span class="t">Clipboard</span></button>
     <button class="tb" data-tab="kbd"><svg class="i" data-i="kbd" style="color:#c4b5fd"></svg><span class="t">Bàn phím</span></button>
     <button class="tb" data-tab="util"><svg class="i" data-i="sliders"></svg><span class="t">Tiện ích</span></button>
@@ -830,7 +930,29 @@ body.fs #fsbtn{display:block}body.fs.bar #fsbtn{display:none}
     <div class="row"><input class="inp" id="cw" inputmode="numeric"><span>×</span><input class="inp" id="ch" inputmode="numeric">
     <button class="btn pri" id="cApply">Áp dụng</button></div>
     <div class="mono" style="margin-top:6px" id="vpInfo"></div></div>
-  <div class="blk"><span class="lab">Chất lượng hình ảnh</span><div class="grid g3" id="quality"></div><div class="mono" id="qDesc" style="margin-top:6px"></div></div>
+</div>
+
+<!-- Hiệu năng -->
+<div class="panel" id="p-perf" role="dialog" aria-label="Hiệu năng">
+  <div class="ph"><h2><svg class="i" data-i="gauge"></svg>Hiệu năng &amp; độ trễ</h2><button class="lnk" data-close>Đóng</button></div>
+  <div class="tiles">
+    <div class="tile" id="tPing"><b id="pfPing">—</b><span>Ping</span></div>
+    <div class="tile"><b id="pfFpsT">60</b><span>FPS</span></div>
+    <div class="tile"><b id="pfRes">—</b><span>Độ phân giải</span></div>
+  </div>
+  <div class="blk"><span class="lab">Cấu hình nhanh</span><div class="grid g3" id="pfProfiles"></div><div class="hint" id="pfDesc"></div></div>
+  <div class="blk"><span class="lab">Tốc độ khung hình <em>mặc định 60</em></span><div class="seg" id="pfFps"></div><div class="hint" id="pfFpsNote"></div></div>
+  <div class="blk">
+    <span class="lab">Chất lượng ảnh</span>
+    <div class="rng-row"><input class="rng" id="rq" type="range" min="0" max="9" step="1"><span class="rng-val" id="rqv"></span></div>
+    <div class="hint">Cao = nét hơn nhưng nặng hơn. Giảm khi bị giật / lag.</div>
+    <span class="lab" style="margin-top:14px">Mức nén</span>
+    <div class="rng-row"><input class="rng" id="rc" type="range" min="0" max="9" step="1"><span class="rng-val" id="rcv"></span></div>
+    <div class="hint">Cao = ít băng thông hơn nhưng tốn CPU máy chủ hơn.</div>
+  </div>
+  <div class="blk"><span class="lab">Giới hạn độ phân giải</span><div class="seg" id="pfCap"></div><div class="hint" id="pfCapNote"></div></div>
+  <div class="tog"><div><b>Tự giảm chất lượng khi mạng chậm</b><small>Theo ping, tự tăng lại khi mạng ổn · không đổi FPS</small></div><button class="sw" id="swAdapt" role="switch"></button></div>
+  <button class="btn w" id="pfReset" style="margin-top:8px">↺ Về mặc định (60 FPS · Cân bằng)</button>
 </div>
 
 <!-- Clipboard -->
@@ -1190,22 +1312,19 @@ const ICONS = {
   sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20"/>',
   refresh: '<path d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16M3 21v-5h5"/>',
-  max: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>'
+  max: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
+  gauge: '<path d="M3.3 18a10 10 0 1 1 17.4 0"/><path d="M12 14l4-5"/><circle cx="12" cy="14" r="1.4"/>'
 };
 $$('svg[data-i]').forEach(s => { s.setAttribute('viewBox', '0 0 24 24'); s.innerHTML = ICONS[s.dataset.i] || ''; });
 
 /* ---------------------------------------------------------------- hằng số */
 const SCALES = [
-  { id: 'fit', t: 'Tự động Fit cửa sổ', d: 'Co giãn vừa khung hình, không vỡ layout' },
-  { id: 'remote', t: 'Đồng bộ kích thước (1:1)', d: 'Desktop tự đổi độ phân giải theo cửa sổ trình duyệt – nét nhất' },
+  { id: 'auto', t: 'Tự động vừa khít', d: 'Desktop tự đổi độ phân giải theo cửa sổ / toàn màn hình – không viền đen (khuyên dùng)' },
+  { id: 'fit', t: 'Giữ tỉ lệ (có thể có viền đen)', d: 'Độ phân giải cố định, co giãn vừa khung' },
+  { id: 'remote', t: 'Đồng bộ 1:1 (không giới hạn)', d: 'Theo cửa sổ, pixel thật – nét nhất nhưng nặng nhất' },
   { id: 'native', t: 'Kích thước gốc', d: 'Giữ nguyên pixel thật, cuộn nếu lớn hơn màn hình' }
 ];
 const RES = [[1920, 1080, 'Full HD'], [1600, 900, 'HD+'], [1440, 900, '16:10'], [1366, 768, 'Laptop'], [1280, 720, 'HD'], [1024, 768, '4:3']];
-const QUAL = {
-  high: { q: 8, c: 1, t: 'Nét cao', d: 'Mạng mạnh/LAN: nét tối đa, tốn băng thông.' },
-  balanced: { q: 6, c: 4, t: 'Cân bằng', d: 'Khuyên dùng: mượt và đủ nét qua tunnel Cloudflare.' },
-  low: { q: 3, c: 7, t: 'Tiết kiệm', d: 'Mạng yếu/4G: ít dữ liệu nhất, hình hơi mềm.' }
-};
 const IMES = [
   { id: 'telex', t: 'Telex giản lược', d: 'aa ee oo aw ow uw dd · sắc s, huyền f, hỏi r, ngã x, nặng j. Giữ nguyên “w” đầu từ (web, word).' },
   { id: 'vni', t: 'VNI', d: 'Gõ số: 1–5 là dấu, 6 mũ, 7 móc, 8 trăng, 9 là đ, 0 xóa dấu.' },
@@ -1230,8 +1349,7 @@ for (let i = 1; i <= 12; i++) SPECIAL['F' + i] = 0xFFBD + i;
 
 /* ---------------------------------------------------------------- trạng thái */
 let RFB = null, rfb = null, connTimer = null, slowT = null, fails = 0, everConnected = false, panelOpen = null;
-let scale = store.get('scale', 'fit'); if (!SCALES.some(s => s.id === scale)) scale = 'fit';
-let qual = store.get('qual', 'balanced'); if (!QUAL[qual]) qual = 'balanced';
+let scale = store.get('scale2', 'auto'); if (!SCALES.some(s => s.id === scale)) scale = 'auto';
 let ime = store.get('ime', 'telex'); if (!IMES.some(s => s.id === ime)) ime = 'telex';
 let clipOn = store.get('clip', true), viewOnly = false, keepOn = store.get('keep', true), panelHid = false, permOK = false;
 let resW = 0, resH = 0;
@@ -1257,7 +1375,7 @@ async function api(path, body) {
 }
 const focusRemote = () => { if (ime === 'os' || (coarse && sinkWanted)) sink.focus({ preventScroll: true }); else rfb && rfb.focus(); };
 // nút bấm không cướp focus của màn hình điều khiển
-document.addEventListener('mousedown', e => { if (e.target.closest('header button, .chip, .opt, .sw, .btn, .lnk')) e.preventDefault(); });
+document.addEventListener('mousedown', e => { if (e.target.closest('header button, .chip, .opt, .sw, .btn, .lnk, .seg button')) e.preventDefault(); });
 
 /* ---------------------------------------------------------------- bảng điều khiển */
 function openPanel(id) {
@@ -1266,6 +1384,7 @@ function openPanel(id) {
   $$('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === panelOpen));
   $('#scrim').classList.toggle('on', !!panelOpen);
   if (panelOpen === 'res') { syncRes(); paintRes(); }
+  if (panelOpen === 'perf') paintPerf();
   if (panelOpen === 'util') { refreshPanel(); paintKa(); }
   if (panelOpen === 'clip') paintClip();
   if (!panelOpen) focusRemote();
@@ -1281,29 +1400,132 @@ addEventListener('keydown', e => {
 /* ---------------------------------------------------------------- áp cấu hình */
 function applyScale() {
   if (!rfb) return;
-  rfb.scaleViewport = scale === 'fit'; rfb.resizeSession = scale === 'remote';
+  rfb.scaleViewport = scale === 'fit' || scale === 'auto'; rfb.resizeSession = scale === 'remote';
   rfb.clipViewport = false; rfb.dragViewport = false;
+  if (scale === 'auto') autoFit(true);
 }
-function applyQual() { if (rfb) { rfb.qualityLevel = QUAL[qual].q; rfb.compressionLevel = QUAL[qual].c; } }
+function applyQual() { if (rfb) { rfb.qualityLevel = perf.q; rfb.compressionLevel = perf.c; } }
 function paintRes() {
   $('#scaleOpts').innerHTML = SCALES.map(s => `<button class="opt ${s.id === scale ? 'on' : ''}" data-s="${s.id}"><span class="r"></span><span><b>${s.t}</b><small>${s.d}</small></span></button>`).join('');
   $('#presets').innerHTML = RES.map(([w, h, t]) => `<button class="chip ${w === resW && h === resH ? 'on' : ''}" data-r="${w}x${h}"><b>${w}×${h}</b><small>${t}</small></button>`).join('');
-  $('#quality').innerHTML = Object.entries(QUAL).map(([k, v]) => `<button class="chip ${k === qual ? 'on' : ''}" data-q="${k}">${v.t}</button>`).join('');
-  $('#qDesc').textContent = QUAL[qual].d;
   $('#cw').value = resW || ''; $('#ch').value = resH || '';
   $('#vpInfo').textContent = `Khung trình duyệt: ${Math.round($('#stage').clientWidth / 2) * 2} × ${Math.round($('#stage').clientHeight / 2) * 2}`;
-  $('#resTxt').textContent = resW ? `${resW} × ${resH} (${scale === 'fit' ? 'Auto' : scale === 'remote' ? '1:1' : 'Gốc'})` : '';
+  const lbl = { auto: 'Auto', fit: 'Fit', remote: '1:1', native: 'Gốc' }[scale];
+  $('#resTxt').textContent = resW ? `${resW} × ${resH} (${lbl})` : '';
+  if (panelOpen === 'perf') paintPerf();
 }
 async function syncRes() { try { const j = await api('/api/display'); if (j.ok) { resW = j.width; resH = j.height; paintRes(); } } catch (e) {} }
 async function setRes(w, h) {
-  if (scale === 'remote') { scale = 'fit'; store.set('scale', scale); applyScale(); toast('Chuyển sang chế độ “Fit” để giữ độ phân giải cố định'); }
+  if (scale === 'remote' || scale === 'auto') { scale = 'fit'; store.set('scale2', scale); applyScale(); toast('Chuyển sang “Giữ tỉ lệ” để giữ độ phân giải cố định'); }
   try { const j = await api('/api/display', { width: w, height: h }); if (j.ok) { resW = j.width; resH = j.height; toast(`Đã đặt ${j.width}×${j.height}`); } else toast('Không đổi được độ phân giải'); } catch (e) { toast('Lỗi máy chủ'); }
   paintRes();
 }
-$('#scaleOpts').onclick = e => { const b = e.target.closest('[data-s]'); if (!b) return; scale = b.dataset.s; store.set('scale', scale); applyScale(); paintRes(); if (scale === 'remote') setTimeout(syncRes, 1200); };
+$('#scaleOpts').onclick = e => { const b = e.target.closest('[data-s]'); if (!b) return; scale = b.dataset.s; store.set('scale2', scale); applyScale(); paintRes(); if (scale === 'remote') setTimeout(syncRes, 1200); };
 $('#presets').onclick = e => { const b = e.target.closest('[data-r]'); if (!b) return; const [w, h] = b.dataset.r.split('x').map(Number); setRes(w, h); };
-$('#quality').onclick = e => { const b = e.target.closest('[data-q]'); if (!b) return; qual = b.dataset.q; store.set('qual', qual); applyQual(); paintRes(); toast('Chất lượng: ' + QUAL[qual].t); };
 $('#cApply').onclick = () => { const w = parseInt($('#cw').value, 10), h = parseInt($('#ch').value, 10); if (w >= 640 && h >= 480) setRes(w, h); else toast('Tối thiểu 640 × 480'); };
+
+/* ---------------------------------------------------------------- HIỆU NĂNG & TỰ ĐỘNG VỪA KHÍT */
+const PROFILES = {
+  ultra: { t: 'Siêu nét', e: '💎', q: 9, c: 0, cap: 'none', d: 'LAN / mạng rất tốt: nét tối đa, tốn băng thông nhất.' },
+  high: { t: 'Nét cao', e: '✨', q: 8, c: 1, cap: 'fhd', d: 'Mạng tốt: hình rất nét, vẫn khá mượt.' },
+  balanced: { t: 'Cân bằng', e: '⚖️', q: 6, c: 4, cap: 'fhd', d: 'Khuyên dùng: mượt và đủ nét qua tunnel Cloudflare.' },
+  low: { t: 'Tiết kiệm', e: '🍃', q: 3, c: 7, cap: 'hd', d: 'Mạng yếu / 4G: ít dữ liệu hơn, giảm lag rõ rệt.' },
+  min: { t: 'Siêu tiết kiệm', e: '🐢', q: 1, c: 9, cap: 'qhd', d: 'Mạng rất chậm: ưu tiên phản hồi nhanh, hình hơi mềm.' }
+};
+const LADDER = ['ultra', 'high', 'balanced', 'low', 'min'];
+const CAPS = {
+  none: { t: 'Gốc', s: 'tối đa', w: 0, h: 0 }, fhd: { t: '1080p', s: '1920×1080', w: 1920, h: 1080 },
+  hd9: { t: '900p', s: '1600×900', w: 1600, h: 900 }, hd: { t: '720p', s: '1280×720', w: 1280, h: 720 }, qhd: { t: '540p', s: '960×540', w: 960, h: 540 }
+};
+const FPSES = [15, 24, 30, 45, 60];
+const PERF_DEF = { profile: 'balanced', base: 'balanced', q: 6, c: 4, cap: 'fhd', fps: 60, adapt: false };
+const clamp9 = v => { v = parseInt(v, 10); return Number.isFinite(v) ? Math.min(9, Math.max(0, v)) : 6; };
+let perf = Object.assign({}, PERF_DEF, store.get('perf2', {}));
+if (!FPSES.includes(perf.fps)) perf.fps = 60;
+if (!CAPS[perf.cap]) perf.cap = 'fhd';
+if (!PROFILES[perf.base]) perf.base = 'balanced';
+perf.q = clamp9(perf.q); perf.c = clamp9(perf.c);
+if (perf.adapt) { const p = PROFILES[perf.base]; perf.q = p.q; perf.c = p.c; perf.cap = p.cap; perf.profile = perf.base; }
+let adIdx = LADDER.indexOf(perf.base), adEma = 0, adGood = 0, adLast = 0, fpsState = '', fpsWarned = false;
+const savePerf = () => store.set('perf2', perf);
+function syncProfileName() { perf.profile = LADDER.find(k => PROFILES[k].q === perf.q && PROFILES[k].c === perf.c && PROFILES[k].cap === perf.cap) || 'custom'; }
+
+function setProfile(id) {
+  const p = PROFILES[id]; if (!p) return;
+  perf.profile = id; perf.q = p.q; perf.c = p.c; perf.cap = p.cap; perf.base = id; adIdx = LADDER.indexOf(id);
+  savePerf(); applyQual(); autoFit(true); paintPerf(); toast('Cấu hình: ' + p.t);
+}
+async function applyFps() {
+  try { const j = await api('/api/perf', { fps: perf.fps }); fpsState = j.ok ? 'ok' : 'fail'; } catch (e) { fpsState = 'fail'; }
+  paintPerf();
+  if (fpsState === 'fail' && !fpsWarned) { fpsWarned = true; toast('Máy chủ chưa đổi được FPS (thiếu tigervnc-tools)', 4500); }
+}
+function paintPerf() {
+  const pg = $('#pfProfiles'); if (!pg) return;
+  pg.innerHTML = LADDER.map(k => `<button class="chip app ${k === perf.profile ? 'on' : ''}" data-p="${k}"><span class="e">${PROFILES[k].e}</span>${PROFILES[k].t}</button>`).join('')
+    + `<button class="chip app ${perf.profile === 'custom' ? 'on' : ''}" data-p="custom" style="opacity:${perf.profile === 'custom' ? 1 : .45}"><span class="e">🎛️</span>Tùy chỉnh</button>`;
+  $('#pfDesc').textContent = perf.profile === 'custom' ? 'Tùy chỉnh: bạn đang tự đặt chất lượng / nén / giới hạn độ phân giải.' : PROFILES[perf.profile].d;
+  $('#pfFps').innerHTML = FPSES.map(n => `<button class="${n === perf.fps ? 'on' : ''}" data-f="${n}">${n}${n === 60 ? '<small>mặc định</small>' : ''}</button>`).join('');
+  const fn = $('#pfFpsNote');
+  fn.className = 'hint ' + (fpsState === 'fail' ? 'bad' : fpsState === 'ok' ? 'ok' : '');
+  fn.textContent = fpsState === 'fail' ? 'Máy chủ chưa đổi được FPS. Cài tigervnc-tools rồi chạy: bash vps.sh reinstall' : fpsState === 'ok' ? 'Đã áp dụng trên máy chủ. FPS thấp = ít dữ liệu, đỡ lag khi mạng yếu.' : 'FPS thấp = ít dữ liệu, đỡ lag khi mạng yếu.';
+  for (const [r, v, k] of [['#rq', '#rqv', 'q'], ['#rc', '#rcv', 'c']]) { $(r).value = perf[k]; $(v).textContent = perf[k]; $(r).style.setProperty('--p', (perf[k] / 9 * 100) + '%'); }
+  $('#pfCap').innerHTML = Object.entries(CAPS).map(([k, v]) => `<button class="${k === perf.cap ? 'on' : ''}" data-c="${k}">${v.t}<small>${v.s}</small></button>`).join('');
+  $('#pfCapNote').textContent = scale === 'auto' ? 'Desktop tự co theo cửa sổ nhưng không vượt mức này – giảm mức này là cách bớt lag hiệu quả nhất.' : 'Chỉ có tác dụng ở chế độ “Tự động vừa khít” (tab Độ phân giải).';
+  sw('#swAdapt', perf.adapt);
+  $('#pfFpsT').textContent = perf.fps; $('#pfRes').textContent = resW ? `${resW}×${resH}` : '—';
+}
+$('#pfProfiles').onclick = e => { const b = e.target.closest('[data-p]'); if (b && b.dataset.p !== 'custom') setProfile(b.dataset.p); };
+$('#pfFps').onclick = e => { const b = e.target.closest('[data-f]'); if (!b) return; perf.fps = +b.dataset.f; savePerf(); applyFps(); paintPerf(); toast('FPS: ' + perf.fps); };
+$('#pfCap').onclick = e => { const b = e.target.closest('[data-c]'); if (!b) return; perf.cap = b.dataset.c; syncProfileName(); savePerf(); autoFit(true); paintPerf(); };
+$('#rq').oninput = e => { perf.q = clamp9(e.target.value); syncProfileName(); savePerf(); applyQual(); paintPerf(); };
+$('#rc').oninput = e => { perf.c = clamp9(e.target.value); syncProfileName(); savePerf(); applyQual(); paintPerf(); };
+$('#swAdapt').onclick = () => {
+  perf.adapt = !perf.adapt;
+  if (perf.adapt) { perf.base = PROFILES[perf.profile] ? perf.profile : 'balanced'; adIdx = LADDER.indexOf(perf.base); adEma = 0; adGood = 0; }
+  savePerf(); paintPerf(); toast(perf.adapt ? 'Đã bật tự điều chỉnh theo độ trễ' : 'Đã tắt tự điều chỉnh');
+};
+$('#pfReset').onclick = () => { perf = Object.assign({}, PERF_DEF); adIdx = LADDER.indexOf('balanced'); savePerf(); applyQual(); applyFps(); autoFit(true); paintPerf(); toast('Đã về mặc định: 60 FPS · Cân bằng'); };
+
+// tự hạ / nâng cấu hình theo ping (không đụng tới FPS)
+function adaptTick(ms) {
+  if (!perf.adapt) return;
+  adEma = adEma ? adEma * 0.6 + ms * 0.4 : ms;
+  const now = Date.now(), base = LADDER.indexOf(perf.base);
+  const go = () => { const p = PROFILES[LADDER[adIdx]]; perf.profile = LADDER[adIdx]; perf.q = p.q; perf.c = p.c; perf.cap = p.cap; applyQual(); autoFit(true); paintPerf(); };
+  if (adEma > 320 && adIdx < LADDER.length - 1 && now - adLast > 10000) { adIdx++; adLast = now; adGood = 0; go(); toast('Mạng chậm → giảm xuống: ' + PROFILES[LADDER[adIdx]].t); }
+  else if (adEma < 110) { if (++adGood >= 5 && adIdx > base && now - adLast > 10000) { adIdx--; adLast = now; adGood = 0; go(); toast('Mạng ổn → nâng lên: ' + PROFILES[LADDER[adIdx]].t); } }
+  else adGood = 0;
+}
+
+// Tự động vừa khít: độ phân giải desktop luôn theo đúng khung hiển thị (có giới hạn), trình duyệt chỉ co giãn nhẹ -> không viền đen
+let fitT = null, fitBusy = false, fitAgain = false;
+function fitTarget() {
+  const st = $('#stage'); let w = st.clientWidth, h = st.clientHeight; if (!w || !h) return null;
+  const cap = CAPS[perf.cap];
+  if (cap && cap.w) { const s = Math.min(1, cap.w / Math.max(w, h), cap.h / Math.min(w, h)); w *= s; h *= s; }
+  const up = Math.max(1, 640 / w, 480 / h); w *= up; h *= up;
+  return [Math.round(w / 2) * 2, Math.round(h / 2) * 2];
+}
+function autoFit(force) {
+  if (scale !== 'auto' || !rfb) return;
+  clearTimeout(fitT);
+  fitT = setTimeout(async () => {
+    if (scale !== 'auto' || !rfb) return;
+    const t = fitTarget(); if (!t) return;
+    if (!force && t[0] === resW && t[1] === resH) return;
+    if (fitBusy) { fitAgain = true; return; }
+    fitBusy = true;
+    try { const j = await api('/api/display', { width: t[0], height: t[1] }); if (j.ok) { resW = j.width; resH = j.height; paintRes(); } } catch (e) {}
+    fitBusy = false;
+    if (fitAgain) { fitAgain = false; autoFit(); }
+  }, force ? 0 : 350);
+}
+new ResizeObserver(() => autoFit()).observe($('#stage'));
+addEventListener('resize', () => autoFit());
+document.addEventListener('fullscreenchange', () => { autoFit(); setTimeout(() => autoFit(true), 700); });
+// lưới an toàn: nếu tỉ lệ desktop lệch khung (viền đen) thì tự khớp lại
+setInterval(() => { if (scale !== 'auto' || !rfb || !resW || fitBusy) return; const t = fitTarget(); if (t && Math.abs(t[0] / t[1] - resW / resH) > 0.01) autoFit(true); }, 4000);
 
 /* ---------------------------------------------------------------- kết nối */
 async function loadCore() {
@@ -1325,7 +1547,7 @@ function connect() {
   rfb.addEventListener('connect', () => {
     clearTimeout(slowT); fails = 0; everConnected = true; mark(2, 'done'); mark(3, 'done');
     setStatus('Đã kết nối', 'ok'); $('#splash').classList.add('hide'); $('#recon').hidden = true;
-    api('/api/keymap', {}).catch(() => {}); syncRes(); focusRemote();
+    api('/api/keymap', {}).catch(() => {}); syncRes().then(() => autoFit(true)); applyFps(); focusRemote();
     if (!store.get('hinted2', false)) { store.set('hinted2', true); toast('Gõ tiếng Việt: Telex đã bật sẵn · đổi ở tab “Bàn phím”', 5000); }
   });
   rfb.addEventListener('disconnect', () => {
@@ -1357,9 +1579,35 @@ document.addEventListener('fullscreenchange', () => {
 $('#bFs').onclick = toggleFs;
 addEventListener('mousemove', e => {
   if (!document.body.classList.contains('fs')) return;
-  if (e.clientY <= 8) { if (!barT) barT = setTimeout(() => { document.body.classList.add('bar'); barT = null; }, 180); }
+  if (e.clientY <= 8) { if (!barT) barT = setTimeout(() => { document.body.classList.add('bar'); barT = null; setTimeout(nudgeAway, 220); }, 180); }
   else if (e.clientY > 64 && !panelOpen) { clearTimeout(barT); barT = null; document.body.classList.remove('bar'); }
 });
+/* Khi chuột rời màn hình ảo (sang thanh công cụ web / ra ngoài trình duyệt) VNC không còn nhận chuyển động,
+   con trỏ từ xa kẹt ở mép -> panel XFCE tự bật mà không tự đóng. Đẩy con trỏ từ xa vào giữa màn hình. */
+let lastEdge = false, awayT = null;
+function nudgeAway() {
+  try {
+    const cv = document.querySelector('#stage canvas'); if (!cv || !rfb) return;
+    const r = cv.getBoundingClientRect();
+    cv.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, buttons: 0,
+      clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
+    lastEdge = false;
+  } catch (e) {}
+}
+(() => {
+  const st = $('#stage');
+  st.addEventListener('mousemove', e => {
+    if (!e.isTrusted) return;
+    const cv = st.querySelector('canvas'); if (!cv) return;
+    const r = cv.getBoundingClientRect(), E = 48;
+    lastEdge = e.clientX - r.left < E || r.right - e.clientX < E || e.clientY - r.top < E || r.bottom - e.clientY < E;
+  }, true);
+  st.addEventListener('mouseenter', () => clearTimeout(awayT));
+  st.addEventListener('mouseleave', e => {
+    if (e.buttons || !lastEdge) return;
+    clearTimeout(awayT); awayT = setTimeout(nudgeAway, 150);
+  });
+})();
 $('#fsbtn').onclick = () => document.body.classList.add('bar');
 $('#fsbtn').ontouchstart = () => document.body.classList.add('bar');
 
@@ -1469,7 +1717,9 @@ $('#bSoft').onclick = () => { sinkWanted = true; sinkClear(); sink.focus({ preve
 /* ---------------------------------------------------------------- ĐỘ TRỄ */
 async function ping() {
   if (document.hidden) return; const t = performance.now(), el = $('#lat');
-  try { await fetch('/api/ping', { cache: 'no-store' }); const ms = Math.round(performance.now() - t); el.textContent = ms + ' ms'; el.className = 'lat hide-m ' + (ms < 120 ? 'ok' : ms < 300 ? 'warn' : 'bad'); }
+  try { await fetch('/api/ping', { cache: 'no-store' }); const ms = Math.round(performance.now() - t); el.textContent = ms + ' ms'; el.className = 'lat hide-m ' + (ms < 120 ? 'ok' : ms < 300 ? 'warn' : 'bad');
+    const pp = $('#pfPing'); if (pp) { pp.textContent = ms + ' ms'; $('#tPing').className = 'tile ' + (ms < 120 ? 'ok' : ms < 300 ? 'warn' : 'bad'); }
+    adaptTick(ms); }
   catch (e) { el.textContent = 'mất mạng'; el.className = 'lat hide-m bad'; }
 }
 setInterval(ping, 4000);
@@ -1584,7 +1834,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && ke
 addEventListener('online', () => { if (!rfb) scheduleConnect(0); });
 
 /* ---------------------------------------------------------------- khởi động */
-paintRes(); paintIme(); paintClip(); checkPerm(); ping(); pollRemote(); sw('#swKa', keepOn); if (keepOn) kaStart();
+paintRes(); paintPerf(); paintIme(); paintClip(); checkPerm(); ping(); pollRemote(); sw('#swKa', keepOn); if (keepOn) kaStart();
 if (await loadCore()) connect();
 </script>
 </body>
@@ -1634,7 +1884,7 @@ ensure_env() {
   if [ -n "$SUDO" ] && ! sudo -n true 2>/dev/null; then
     die "Cần quyền sudo không mật khẩu (Codespaces có sẵn). Hoặc chạy bằng root."
   fi
-  local want; want="$(printf '%s\n' "${APT_PKGS[@]}" openjdk gradle-$GRADLE_VER | cksum | cut -d' ' -f1)"
+  local want; want="$(printf '%s\n' "${APT_PKGS[@]}" "${OPT_PKGS[@]}" openjdk gradle-$GRADLE_VER | cksum | cut -d' ' -f1)"
   if env_ready && [ "$(cat "$ENV_STAMP" 2>/dev/null)" = "$want" ]; then
     ok "Môi trường XFCE đã cài sẵn ${c_dim}(bỏ qua)${c_0}"
   else
@@ -1897,7 +2147,7 @@ start_xvnc() {
   rm -f "/tmp/.X${DNUM}-lock" "/tmp/.X11-unix/X${DNUM}"
   detach xvnc Xvnc ":$DNUM" -geometry "$GEOMETRY" -depth 24 -dpi 96 \
     -rfbport "$VNC_PORT" -localhost -SecurityTypes None -AlwaysShared -ac \
-    -desktop "XFCE"
+    -desktop "XFCE" -FrameRate 60
   if wait_for "Đang bật màn hình ảo (Xvnc)" 30 "" xvnc_ready; then
     xset s off -dpms >/dev/null 2>&1 || true
     xset r on >/dev/null 2>&1 || true
