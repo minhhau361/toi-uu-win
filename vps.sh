@@ -246,6 +246,8 @@ write_assets() {
 #!/usr/bin/env python3
 """Web server: noVNC tĩnh (gzip+ETag) + WebSocket->TigerVNC + clipboard + điều khiển desktop."""
 import asyncio, base64, gzip, hashlib, os, re, socket, subprocess, sys, time
+from collections import deque
+import aiohttp
 from aiohttp import web, WSMsgType
 
 WEB = os.environ.get("VPS_WEB", ".")
@@ -614,6 +616,113 @@ async def api_health(request):
                              headers={"Cache-Control": "no-store"})
 
 
+# ----------------------------------------------------------------- ping giữ hoạt động từ bên ngoài
+# Dịch vụ ngoài (UptimeRobot, cron-job.org, curl...) gọi GET các API bên dưới qua link Cloudflare Tunnel.
+# Request nào đi qua tunnel (có CF-Connecting-IP) mà KHÔNG phải của chính giao diện web hay của server
+# tự kiểm tra thì được tính là "ping từ bên ngoài".
+START = time.time()
+LOG_DIR = os.environ.get("VPS_LOG", "")
+CHECK_EVERY = 10          # giây giữa hai lần server tự kiểm tra API
+EXT_WINDOW = 360          # giây: còn thấy ping ngoài trong khoảng này = "đang hoạt động"
+PINGABLE = ("/api/keepalive", "/api/health", "/api/ping", "/api/display", "/api/perf", "/api/panel")
+NOSTORE = {"Cache-Control": "no-store"}
+xping = {"total": 0, "last": 0.0, "path": "", "ua": "", "cc": "", "ts": deque(maxlen=120)}
+tabping = {"last": 0.0}
+mon = {"t": 0.0, "n": 0, "web": [], "x": False, "tunnel": {"url": "", "ok": None, "ms": 0, "code": 0}}
+TUN_RE = re.compile(rb"https://[a-z0-9-]+\.trycloudflare\.com")
+
+
+@web.middleware
+async def track(request, handler):
+    p = request.path
+    if p in PINGABLE and request.method in ("GET", "HEAD"):
+        h, now = request.headers, time.time()
+        src = h.get("X-VPS-Src")
+        if src == "ui":                      # tab trình duyệt của chính giao diện này
+            if p in ("/api/ping", "/api/health"):
+                tabping["last"] = now
+        elif (src != "self" and h.get("CF-Connecting-IP")
+              and h.get("Sec-Fetch-Site") != "same-origin" and h.get("Sec-Fetch-Mode") != "navigate"):
+            xping["total"] += 1
+            xping["last"], xping["path"] = now, p
+            xping["ua"] = h.get("User-Agent", "")[:80]
+            xping["cc"] = h.get("CF-IPCountry", "")[:3]
+            xping["ts"].append(now)
+    return await handler(request)
+
+
+def tunnel_url():
+    if not LOG_DIR:
+        return ""
+    try:
+        with open(os.path.join(LOG_DIR, "cloudflared.log"), "rb") as f:
+            m = TUN_RE.search(f.read(262144))
+        return m.group(0).decode() if m else ""
+    except OSError:
+        return ""
+
+
+async def probe(sess, base, path):
+    t = time.perf_counter()
+    try:
+        async with sess.get(base + path, headers={"X-VPS-Src": "self"}, allow_redirects=False) as r:
+            await r.read()
+            return {"p": path, "ok": r.status < 400, "code": r.status,
+                    "ms": round((time.perf_counter() - t) * 1000)}
+    except Exception as e:  # noqa
+        return {"p": path, "ok": False, "code": 0, "err": type(e).__name__,
+                "ms": round((time.perf_counter() - t) * 1000)}
+
+
+async def monitor_task():
+    """Mỗi CHECK_EVERY giây: gọi thử toàn bộ API (nội bộ + qua link công khai) và ghi lại kết quả."""
+    timeout = aiohttp.ClientTimeout(total=8)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "vps-selfcheck"}) as sess:
+        while True:
+            t0 = time.time()
+            try:
+                local = "http://127.0.0.1:%d" % PORT
+                res = await asyncio.gather(*(probe(sess, local, p) for p in PINGABLE))
+                x_ok = (await asyncio.to_thread(run, ["xset", "q"], None, 4))[0] == 0
+                url = await asyncio.to_thread(tunnel_url)
+                tun = {"url": url, "ok": None, "ms": 0, "code": 0}
+                if url:
+                    r = await probe(sess, url, "/api/keepalive")
+                    tun.update(ok=r["ok"], ms=r["ms"], code=r["code"])
+                mon.update(t=t0, n=mon["n"] + 1, web=list(res), x=x_ok, tunnel=tun)
+            except Exception as e:  # noqa
+                print("monitor:", e, file=sys.stderr, flush=True)
+            await asyncio.sleep(max(1.0, CHECK_EVERY - (time.time() - t0)))
+
+
+def ext_view(now):
+    ts = list(xping["ts"])
+    gaps = sorted(b - a for a, b in zip(ts, ts[1:]) if b > a)
+    iv = gaps[len(gaps) // 2] if len(gaps) >= 2 else 0
+    since = (now - xping["last"]) if xping["last"] else None
+    return {"state": "none" if since is None else ("active" if since <= EXT_WINDOW else "stale"),
+            "total": xping["total"], "since": since, "window": EXT_WINDOW,
+            "recent": sum(1 for x in ts if now - x <= 600), "interval": round(iv),
+            "path": xping["path"], "ua": xping["ua"], "cc": xping["cc"],
+            "tracking": int(now - START)}
+
+
+async def api_keepalive(request):
+    return web.json_response({"ok": True, "ts": int(time.time() * 1000),
+                              "uptime": int(time.time() - START)}, headers=NOSTORE)
+
+
+async def api_monitor(request):
+    now = time.time()
+    return web.json_response({
+        "ready": mon["n"] > 0, "every": CHECK_EVERY, "n": mon["n"],
+        "age": round(now - mon["t"], 1) if mon["t"] else None,
+        "web": mon["web"], "x": mon["x"], "tunnel": mon["tunnel"], "public": mon["tunnel"]["url"],
+        "ext": ext_view(now),
+        "tab": {"since": (now - tabping["last"]) if tabping["last"] else None},
+    }, headers=NOSTORE)
+
+
 async def ws_proxy(request):
     ws = web.WebSocketResponse(protocols=("binary",), max_msg_size=0, heartbeat=20, compress=False)
     await ws.prepare(request)
@@ -699,14 +808,17 @@ async def on_start(app):
     cond, xlock = asyncio.Condition(), asyncio.Lock()
     app["watcher"] = asyncio.create_task(watcher())
     app["keymap"] = asyncio.create_task(keymap_task())
+    app["monitor"] = asyncio.create_task(monitor_task())
 
 
 def main():
-    app = web.Application(client_max_size=80 * 1024 * 1024)
+    app = web.Application(client_max_size=80 * 1024 * 1024, middlewares=[track])
     r = app.router
     r.add_get("/websockify", ws_proxy)
     r.add_get("/api/ping", api_ping)
     r.add_get("/api/health", api_health)
+    r.add_get("/api/keepalive", api_keepalive)
+    r.add_get("/api/monitor", api_monitor)
     r.add_get("/api/clip/poll", api_poll)
     r.add_post("/api/clip", api_set)
     r.add_post("/api/keymap", api_keymap)
@@ -888,6 +1000,19 @@ input.rng::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:
 .tile span{display:block;margin-top:2px;font-size:10px;letter-spacing:.07em;text-transform:uppercase;color:var(--mut)}
 .tile.ok b{color:var(--ok)}.tile.warn b{color:var(--warn)}.tile.bad b{color:var(--bad)}
 
+/* ---------- ping giữ hoạt động từ bên ngoài ---------- */
+.xpill{flex:none;padding:3px 10px;border-radius:99px;font:600 11px var(--fd);background:rgba(148,163,184,.08);color:var(--mut);border:1px solid var(--line)}
+.xpill.ok,.xpill.warn,.xpill.bad{border-color:currentColor}
+.xpill.ok{color:var(--ok)}.xpill.warn{color:var(--warn)}.xpill.bad{color:var(--bad)}
+.xrow{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:9px;margin-bottom:5px;background:rgba(15,23,42,.55);border:1px solid var(--line);font-size:11.5px}
+.xrow .d{flex:none;width:8px;height:8px;border-radius:50%;background:#64748b}
+.xrow.ok .d{background:var(--ok)}.xrow.warn .d{background:var(--warn)}.xrow.bad .d{background:var(--bad)}
+.xrow code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 11.5px var(--fm);color:var(--txt)}
+.xrow .ms{flex:none;color:var(--mut);font:11px var(--fm)}
+.xrow.bad .ms{color:var(--bad)}
+.xcp{flex:none;padding:3px 8px;border-radius:7px;font-size:11px;cursor:pointer;background:#1e293b;color:var(--txt);border:1px solid var(--line)}
+.xcp:hover{border-color:var(--acc)}
+
 @media(max-width:700px){
  .brand~.sl,.mono,.hide-m,.tb .t{display:none}
  .tb{padding:7px 9px}
@@ -991,6 +1116,14 @@ input.rng::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:
     <div class="tog"><div><b>Giữ kết nối (chống ngủ)</b><small id="kaDesc">Ping nền + Wake Lock + âm thanh im lặng</small></div><button class="sw" id="swKa"></button></div>
   </div>
   <div class="blk"><div class="stat" id="kaStat"></div></div>
+  <div class="blk" id="extBlk">
+    <span class="lab">Ping giữ hoạt động từ bên ngoài <em>qua Cloudflare Tunnel</em></span>
+    <div class="tog"><div><b id="extT">Đang kiểm tra…</b><small id="extS"></small></div><span class="xpill" id="extP">…</span></div>
+    <div class="stat" id="extStat"></div>
+    <span class="lab" style="margin-top:14px">Trạng thái API <em id="extChk"></em></span>
+    <div id="extRows"></div>
+    <div class="hint" id="extHint"></div>
+  </div>
   <div class="grid g2">
     <button class="btn" id="bShot">📷 Chụp màn hình</button>
     <button class="btn" id="bHealth">🔗 Sao chép link health</button>
@@ -1370,7 +1503,7 @@ const toB64 = buf => { const u = new Uint8Array(buf); let s = ''; for (let i = 0
 const fromB64 = b => Uint8Array.from(atob(b), c => c.charCodeAt(0));
 async function sha1(buf) { const d = await crypto.subtle.digest('SHA-1', buf); return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join(''); }
 async function api(path, body) {
-  const r = await fetch(path, body === undefined ? { cache: 'no-store' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const r = await fetch(path, body === undefined ? { cache: 'no-store', headers: { 'X-VPS-Src': 'ui' } } : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VPS-Src': 'ui' }, body: JSON.stringify(body) });
   return r.json();
 }
 const focusRemote = () => { if (ime === 'os' || (coarse && sinkWanted)) sink.focus({ preventScroll: true }); else rfb && rfb.focus(); };
@@ -1385,7 +1518,7 @@ function openPanel(id) {
   $('#scrim').classList.toggle('on', !!panelOpen);
   if (panelOpen === 'res') { syncRes(); paintRes(); }
   if (panelOpen === 'perf') paintPerf();
-  if (panelOpen === 'util') { refreshPanel(); paintKa(); }
+  if (panelOpen === 'util') { refreshPanel(); paintKa(); extStart(); }
   if (panelOpen === 'clip') paintClip();
   if (!panelOpen) focusRemote();
 }
@@ -1717,7 +1850,7 @@ $('#bSoft').onclick = () => { sinkWanted = true; sinkClear(); sink.focus({ preve
 /* ---------------------------------------------------------------- ĐỘ TRỄ */
 async function ping() {
   if (document.hidden) return; const t = performance.now(), el = $('#lat');
-  try { await fetch('/api/ping', { cache: 'no-store' }); const ms = Math.round(performance.now() - t); el.textContent = ms + ' ms'; el.className = 'lat hide-m ' + (ms < 120 ? 'ok' : ms < 300 ? 'warn' : 'bad');
+  try { await fetch('/api/ping', { cache: 'no-store', headers: { 'X-VPS-Src': 'ui' } }); const ms = Math.round(performance.now() - t); el.textContent = ms + ' ms'; el.className = 'lat hide-m ' + (ms < 120 ? 'ok' : ms < 300 ? 'warn' : 'bad');
     const pp = $('#pfPing'); if (pp) { pp.textContent = ms + ' ms'; $('#tPing').className = 'tile ' + (ms < 120 ? 'ok' : ms < 300 ? 'warn' : 'bad'); }
     adaptTick(ms); }
   catch (e) { el.textContent = 'mất mạng'; el.className = 'lat hide-m bad'; }
@@ -1809,7 +1942,7 @@ $('#bRestart').onclick = async () => {
 };
 /* giữ kết nối: ping nền (Worker) + Wake Lock + âm thanh im lặng */
 const Ka = { worker: null, ctx: null, lock: null, ok: true, ms: 0, n: 0 };
-const WSRC = `let t=null;async function p(u){const s=Date.now();try{const r=await fetch(u+'?t='+s,{cache:'no-store',keepalive:true});await r.json();self.postMessage({ok:true,ms:Date.now()-s})}catch(e){self.postMessage({ok:false,ms:Date.now()-s})}}
+const WSRC = `let t=null;async function p(u){const s=Date.now();try{const r=await fetch(u+'?t='+s,{cache:'no-store',keepalive:true,headers:{'X-VPS-Src':'ui'}});await r.json();self.postMessage({ok:true,ms:Date.now()-s})}catch(e){self.postMessage({ok:false,ms:Date.now()-s})}}
 self.onmessage=e=>{const m=e.data;if(m.t==='start'){clearInterval(t);p(m.u);t=setInterval(()=>p(m.u),10000)}else if(m.t==='stop'){clearInterval(t);t=null}}`;
 function kaStart() {
   if (!Ka.worker) {
@@ -1832,6 +1965,67 @@ $('#swKa').onclick = () => { keepOn = !keepOn; store.set('keep', keepOn); sw('#s
 addEventListener('pointerdown', () => kaAudio(), { once: true, capture: true });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && keepOn) { kaStart(); if (!rfb && everConnected) scheduleConnect(0); } });
 addEventListener('online', () => { if (!rfb) scheduleConnect(0); });
+
+/* ---------------------------------------------------------------- ping giữ hoạt động từ bên ngoài + giám sát API */
+const Ext = { j: null, at: 0, err: false, timer: null, n: 0 };
+const escH = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const dur = s => { s = Math.max(0, Math.round(s)); return s < 60 ? s + ' giây' : s < 3600 ? Math.floor(s / 60) + ' phút ' + (s % 60) + ' giây' : Math.floor(s / 3600) + ' giờ ' + Math.floor(s % 3600 / 60) + ' phút'; };
+async function extPoll() {
+  try { Ext.j = await api('/api/monitor'); Ext.at = performance.now(); Ext.err = false; } catch (e) { Ext.err = true; }
+  paintExt();
+}
+function extStart() {
+  extPoll(); Ext.n = 0; clearInterval(Ext.timer);
+  Ext.timer = setInterval(() => {
+    if (panelOpen !== 'util') { clearInterval(Ext.timer); Ext.timer = null; return; }
+    if (++Ext.n % 10 === 0) extPoll(); else paintExt();   // dữ liệu làm mới mỗi 10 giây, đồng hồ nhích mỗi giây
+  }, 1000);
+}
+function paintExt() {
+  const T = $('#extT'); if (!T) return;
+  const j = Ext.j, pill = (c, t) => { const p = $('#extP'); p.className = 'xpill ' + c; p.textContent = t; };
+  if (!j) {
+    T.textContent = Ext.err ? 'Không đọc được trạng thái từ server' : 'Đang kiểm tra…';
+    $('#extS').textContent = ''; pill(Ext.err ? 'bad' : '', Ext.err ? 'Lỗi' : '…'); return;
+  }
+  const adv = (performance.now() - Ext.at) / 1000, e = j.ext;
+  const since = e.since == null ? null : e.since + adv;
+  const st = since == null ? 'none' : since <= e.window ? 'active' : 'stale';
+  if (st === 'active') { T.textContent = 'Đang nhận ping từ bên ngoài'; pill('ok', 'Hoạt động'); }
+  else if (st === 'stale') { T.textContent = 'Đã lâu chưa có ping từ bên ngoài'; pill('warn', 'Im lặng'); }
+  else { T.textContent = 'Chưa thấy ping nào từ bên ngoài'; pill('bad', 'Chưa có'); }
+  $('#extS').textContent = since == null ? 'Dán link /api/keepalive vào dịch vụ ping (UptimeRobot, cron-job.org…)'
+    : 'Ping gần nhất ' + dur(since) + ' trước · ' + e.path + (e.ua ? ' · ' + e.ua : '');
+  const tab = j.tab && j.tab.since != null ? j.tab.since + adv : null;
+  $('#extStat').innerHTML =
+    `<span>Tổng ping ngoài: <b>${e.total}</b></span>` +
+    `<span>10 phút qua: <b>${e.recent}</b></span>` +
+    `<span>Chu kỳ ước tính: <b>${e.interval ? '~' + dur(e.interval) : '—'}</b></span>` +
+    `<span>Quốc gia nguồn: <b>${e.cc ? escH(e.cc) : '—'}</b></span>` +
+    `<span>Tab trình duyệt: <b>${tab != null && tab < 30 ? 'đang ping' : 'không ping'}</b></span>` +
+    `<span>Đã theo dõi: <b>${dur(e.tracking + adv)}</b></span>`;
+  $('#extChk').textContent = 'tự kiểm tra mỗi ' + j.every + ' giây' + (j.age != null ? ' · vừa xong ' + dur(j.age + adv) + ' trước' : '');
+  const base = (j.public || location.origin), rows = [], tn = j.tunnel;
+  const row = (cls, label, ms, cp, star) => `<div class="xrow ${cls}"><i class="d"></i><code title="${escH(label)}">${escH(label)}${star ? ' ★' : ''}</code><span class="ms">${escH(ms)}</span>${cp ? `<button class="xcp" data-cp="${escH(cp)}">Sao chép</button>` : ''}</div>`;
+  let bad = 0;
+  if (!j.ready) rows.push(row('warn', 'Đang kiểm tra lần đầu…', '', ''));
+  else {
+    rows.push(row(!tn.url ? 'warn' : tn.ok ? 'ok' : 'bad', tn.url ? 'Tunnel: ' + tn.url.replace('https://', '') : 'Cloudflare Tunnel (đang chờ link)', tn.url ? (tn.ok ? tn.ms + ' ms' : 'lỗi ' + (tn.code || '')) : '—', ''));
+    rows.push(row(j.x ? 'ok' : 'bad', 'Màn hình ảo (Xvnc)', j.x ? 'ổn' : 'lỗi', ''));
+    j.web.forEach(w => rows.push(row(w.ok ? 'ok' : 'bad', w.p, w.ok ? w.ms + ' ms' : 'lỗi ' + (w.code || w.err || ''), base + w.p, w.p === '/api/keepalive')));
+    bad = j.web.filter(w => !w.ok).length + (j.x ? 0 : 1) + (tn.url && !tn.ok ? 1 : 0);
+  }
+  $('#extRows').innerHTML = rows.join('');
+  const h = $('#extHint');
+  h.className = 'hint' + (bad ? ' bad' : '');
+  h.textContent = bad ? `Có ${bad} mục đang lỗi – xem các dòng đỏ ở trên.`
+    : !j.public ? 'Chưa có link Cloudflare nên đang dùng địa chỉ hiện tại. Đợi tunnel lên rồi sao chép lại link.'
+    : '★ Dùng /api/keepalive, gọi GET mỗi 5 phút. Link tunnel đổi mỗi lần tunnel chạy lại – nhớ cập nhật ở dịch vụ ping.';
+}
+$('#extRows').onclick = async ev => {
+  const b = ev.target.closest('[data-cp]'); if (!b) return; const u = b.dataset.cp;
+  try { await navigator.clipboard.writeText(u); toast('Đã sao chép: ' + u, 3500); } catch (e) { toast(u, 5000); }
+};
 
 /* ---------------------------------------------------------------- khởi động */
 paintRes(); paintPerf(); paintIme(); paintClip(); checkPerm(); ping(); pollRemote(); sw('#swKa', keepOn); if (keepOn) kaStart();
@@ -1982,7 +2176,7 @@ load_env() {
   local j; j="$(command -v java 2>/dev/null)" && export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$j")")")"
   export GRADLE_USER_HOME="$HOME/.gradle"
   export VPS_CHROME="$ROOT/bin/chrome"
-  export VPS_WEB="$ROOT/noVNC" VPS_PORT="$WEB_PORT" VPS_VNC_PORT="$VNC_PORT"
+  export VPS_WEB="$ROOT/noVNC" VPS_PORT="$WEB_PORT" VPS_VNC_PORT="$VNC_PORT" VPS_LOG="$LOG"
   mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$HOME/Desktop" "$HOME/Downloads"
 }
 
@@ -2231,6 +2425,7 @@ show_url() {
   echo "      ${c_bold}${c_b}$u${c_0}"
   echo
   echo "  ${c_dim}• Không cần mật khẩu · link đổi mỗi khi tunnel chạy lại${c_0}"
+  echo "  ${c_dim}• Link để dịch vụ ngoài ping giữ hoạt động: ${c_0}${c_b}$u/api/keepalive${c_0}"
   echo "  ${c_dim}• Thanh trên cùng: Độ phân giải · Clipboard · Bàn phím · Tiện ích · Full Screen${c_0}"
   echo "  ${c_dim}• Gõ tiếng Việt: Telex bật sẵn, đổi VNI/OS ở tab Bàn phím${c_0}"
   echo "  ${c_dim}• Xem lại link: bash vps.sh url   ·   Tắt: bash vps.sh stop${c_0}"
