@@ -20,7 +20,8 @@
 #
 #  Dữ liệu ($HOME của desktop) nằm ở: <thư mục script>/vps/home  -> bền vững.
 #
-#  Bàn phím: bộ gõ Telex/VNI chạy NGAY TRÊN TRÌNH DUYỆT rồi gửi ký tự Unicode qua
+#  Bàn phím: mặc định truyền thẳng chữ từ bộ gõ máy bạn (UniKey…); Telex/VNI trên web là tùy chọn.
+#  Mọi ký tự đều gửi dạng Unicode qua
 #  chính kênh VNC (không dùng fcitx5/XIM nên không mất dấu, kẹt phím, lệch thứ tự).
 # =============================================================================
 set -uo pipefail
@@ -1553,10 +1554,9 @@ const SCALES = [
 ];
 const RES = [[1920, 1080, 'Full HD'], [1600, 900, 'HD+'], [1440, 900, '16:10'], [1366, 768, 'Laptop'], [1280, 720, 'HD'], [1024, 768, '4:3']];
 const IMES = [
+  { id: 'stream', t: 'Truyền thẳng từ bàn phím máy bạn', d: 'Mặc định. Gõ bằng UniKey, EVKey hoặc bộ gõ của hệ điều hành; desktop nhận đúng chữ đã gõ.' },
   { id: 'telex', t: 'Telex giản lược', d: 'aa ee oo aw ow uw dd · sắc s, huyền f, hỏi r, ngã x, nặng j. Giữ nguyên “w” đầu từ (web, word).' },
   { id: 'vni', t: 'VNI', d: 'Gõ số: 1–5 là dấu, 6 mũ, 7 móc, 8 trăng, 9 là đ, 0 xóa dấu.' },
-  { id: 'direct', t: 'Gõ thẳng (UniKey/EVKey máy bạn)', d: 'Không xử lý gì thêm – dùng khi máy bạn đã có bộ gõ tiếng Việt riêng.' },
-  { id: 'os', t: 'Bộ gõ hệ điều hành (macOS/IBus/Gboard)', d: 'Nhập qua ô ẩn để IME của máy hoạt động; phím đặc biệt vẫn gửi bình thường.' }
 ];
 const SHORT = [
   ['Alt+Tab', 'Đổi cửa sổ'], ['Super', 'Menu ứng dụng'], ['Esc', ''], ['Tab', ''], ['Ctrl+Alt+T', 'Terminal'], ['Alt+F4', 'Đóng cửa sổ'],
@@ -1577,7 +1577,7 @@ for (let i = 1; i <= 12; i++) SPECIAL['F' + i] = 0xFFBD + i;
 /* ---------------------------------------------------------------- trạng thái */
 let RFB = null, rfb = null, connTimer = null, slowT = null, fails = 0, everConnected = false, panelOpen = null;
 let scale = store.get('scale2', 'auto'); if (!SCALES.some(s => s.id === scale)) scale = 'auto';
-let ime = store.get('ime', 'telex'); if (!IMES.some(s => s.id === ime)) ime = 'telex';
+let ime = store.get('ime2', 'stream'); if (!IMES.some(s => s.id === ime)) ime = 'stream';
 let clipOn = store.get('clip', true), viewOnly = false, keepOn = store.get('keep', true), panelHid = false, permOK = false;
 let resW = 0, resH = 0;
 const coarse = matchMedia('(pointer:coarse)').matches;
@@ -1598,7 +1598,7 @@ async function api(path, body) {
   const r = await fetch(path, body === undefined ? { cache: 'no-store', headers: { 'X-VPS-Src': 'ui' } } : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VPS-Src': 'ui' }, body: JSON.stringify(body) });
   return r.json();
 }
-const focusRemote = () => { if (ime === 'os' || (coarse && sinkWanted)) sink.focus({ preventScroll: true }); else rfb && rfb.focus(); };
+const focusRemote = () => { if ((ime === 'stream' && !coarse) || (coarse && sinkWanted)) sink.focus({ preventScroll: true }); else rfb && rfb.focus(); };
 // nút bấm không cướp focus của màn hình điều khiển
 document.addEventListener('mousedown', e => { if (e.target.closest('#dock button, .chip, .opt, .sw, .btn, .x, .seg button, .swatch')) e.preventDefault(); });
 
@@ -1917,14 +1917,14 @@ function connect() {
   setStatus('Đang kết nối VNC…', 'warn');
   const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/websockify';
   try { rfb = new RFB($('#stage'), url, { wsProtocols: ['binary'], shared: true }); } catch (e) { rfb = null; fails++; scheduleConnect(2000); return; }
-  rfb.background = '#080B10'; rfb.showDotCursor = false; rfb.viewOnly = viewOnly; rfb.focusOnClick = true;
+  rfb.background = '#080B10'; rfb.showDotCursor = false; rfb.viewOnly = viewOnly; rfb.focusOnClick = ime !== 'stream' || coarse;
   applyScale(); applyQual();
   slowT = setTimeout(() => sub('Lâu hơn bình thường… vẫn đang thử, bạn đợi chút nhé.'), 15000);
   rfb.addEventListener('connect', () => {
     clearTimeout(slowT); fails = 0; everConnected = true; mark(2, 'done'); mark(3, 'done');
     setStatus('Đã kết nối', 'ok'); $('#splash').classList.add('hide'); $('#recon').hidden = true;
     api('/api/keymap', {}).catch(() => {}); syncRes().then(() => autoFit(true)); applyFps(); focusRemote();
-    if (!store.get('hinted2', false)) { store.set('hinted2', true); toast('Gõ tiếng Việt: Telex đã bật sẵn · đổi ở mục “Bàn phím”', 5000); }
+    if (!store.get('hinted3', false)) { store.set('hinted3', true); toast('Gõ bằng UniKey hoặc bộ gõ trên máy bạn. Muốn dùng Telex/VNI của web: mục “Bàn phím”', 6000); }
   });
   rfb.addEventListener('disconnect', () => {
     clearTimeout(slowT); rfb = null; fails++; releaseAll();
@@ -1987,6 +1987,7 @@ function typeChar(ch) { if (ch === '\n') tap(0xFF0D, 'Enter'); else if (ch === '
 async function typeText(s) { for (const ch of s) { typeChar(ch); if (s.length > 200) await sleep(2); } }
 function releaseAll() {
   held.forEach(n => rkey(KS[n][0], KS[n][1], false)); held.clear(); paintMods();
+  releasePressed();
   if (rfb) ['Ctrl', 'Alt', 'Shift', 'Super'].forEach(n => rkey(KS[n][0], KS[n][1], false));
 }
 function paintMods() { $$('#mods [data-m]').forEach(b => b.classList.toggle('on', held.has(b.dataset.m))); }
@@ -2016,10 +2017,10 @@ const eng = new VietnameseImeEngine();
 const captured = new Set();
 function paintIme() {
   $('#imeOpts').innerHTML = IMES.map(s => `<button class="opt ${s.id === ime ? 'on' : ''}" data-ime="${s.id}"><span class="r"></span><span><b>${s.t}</b><small>${s.d}</small></span></button>`).join('');
-  $('#imeState').textContent = ime === 'telex' ? '· TELEX' : ime === 'vni' ? '· VNI' : ime === 'os' ? '· IME máy' : '· Gõ thẳng';
+  $('#imeState').textContent = ime === 'telex' ? 'TELEX' : ime === 'vni' ? 'VNI' : 'bộ gõ máy bạn';
 }
 $('#imeOpts').onclick = e => {
-  const b = e.target.closest('[data-ime]'); if (!b) return; ime = b.dataset.ime; store.set('ime', ime); eng.reset(); paintIme();
+  const b = e.target.closest('[data-ime]'); if (!b) return; commitSink(); releaseAll(); ime = b.dataset.ime; store.set('ime2', ime); eng.reset(); if (rfb) rfb.focusOnClick = ime !== 'stream' || coarse; paintIme();
   api('/api/keymap', {}).catch(() => {}); toast('Kiểu gõ: ' + IMES.find(s => s.id === ime).t); setTimeout(focusRemote, 0);
 };
 function onKeyDown(e) {
@@ -2046,38 +2047,87 @@ function onKeyUp(e) {
 stage.addEventListener('keydown', onKeyDown, true);
 stage.addEventListener('keyup', onKeyUp, true);
 stage.addEventListener('keypress', e => { if (e.code && captured.has(e.code)) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
-stage.addEventListener('pointerdown', () => { eng.reset(); if (coarse || ime === 'os') { if (ime === 'os') setTimeout(() => sink.focus({ preventScroll: true }), 0); } }, true);
+stage.addEventListener('pointerdown', () => { eng.reset(); commitSink(); if (ime === 'stream' && !coarse) setTimeout(focusRemote, 0); }, true);
 stage.addEventListener('pointerup', () => { if (held.size) setTimeout(releaseLatched, 120); }, true);
-setInterval(() => { if (rfb && (ime === 'telex' || ime === 'vni')) api('/api/keymap', {}).catch(() => {}); }, 45000);
+setInterval(() => { if (rfb) api('/api/keymap', {}).catch(() => {}); }, 45000);
 
-/* --- ô nhập ẩn: bàn phím điện thoại + IME hệ điều hành (Gboard, macOS, IBus…) --- */
-let prev = '', composing = false;
-function sinkClear() { sink.value = ''; prev = ''; }
-sink.addEventListener('compositionstart', () => { composing = true; });
-sink.addEventListener('compositionend', () => { composing = false; flush(); if (sink.value.length > 48) sinkClear(); });
+/* --- TRUYỀN THẲNG (mặc định) + bàn phím điện thoại ---
+   Ô nhập ẩn nhận đúng những gì máy bạn tạo ra (UniKey, EVKey, IME hệ điều hành, Gboard…), tự áp
+   Backspace/ký tự thay thế tại chỗ, rồi chỉ gửi phần thay đổi sang desktop. Phím điều khiển gửi trực tiếp. */
+const HIDDEN_CHARS = /[​‌ ⁠﻿]/g;      // ký tự "mồi" bộ gõ chèn để chặn gợi ý của trình duyệt
+const MODKEYS = {
+  ShiftLeft: 0xFFE1, ShiftRight: 0xFFE2, ControlLeft: 0xFFE3, ControlRight: 0xFFE4,
+  AltLeft: 0xFFE9, AltRight: 0xFFEA, MetaLeft: 0xFFEB, MetaRight: 0xFFEC
+};
+const NAMED = Object.assign({ ContextMenu: 0xFF67, Pause: 0xFF13, PrintScreen: 0xFF61 }, SPECIAL);
+const pressed = new Map();                    // phím đang giữ trên desktop: id -> [keysym, code]
+let prev = '', flushT = null;
+const sinkText = () => sink.value.replace(HIDDEN_CHARS, '').normalize('NFC');
+function sinkClear() { clearTimeout(flushT); flushT = null; sink.value = ''; prev = ''; }
 function flush() {
+  clearTimeout(flushT); flushT = null;
   if (!rfb || viewOnly) return;
-  const cur = sink.value; let i = 0; const m = Math.min(prev.length, cur.length);
-  while (i < m && prev[i] === cur[i]) i++;
-  const del = [...prev.slice(i)].length;
-  for (let n = 0; n < del; n++) tap(0xFF08, 'Backspace');
-  typeText(cur.slice(i)); prev = cur;
+  const a = Array.from(prev), b = Array.from(sinkText()); let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  for (let n = i; n < a.length; n++) tap(0xFF08, 'Backspace');
+  for (const ch of b.slice(i)) typeChar(ch);
+  prev = b.join('');
 }
-sink.addEventListener('input', () => { flush(); if (!composing && sink.value.length > 48) sinkClear(); });
+// gom các thay đổi sát nhau (xóa rồi gõ lại của bộ gõ) trong 12 ms
+const queueFlush = () => { if (!flushT) flushT = setTimeout(() => { flush(); trimSink(); }, 12); };
+function trimSink() {                          // giữ ngữ cảnh ngắn, chỉ cắt ở ranh giới từ
+  if (composing || sink.value.length < 80 || !/\s$/.test(sink.value)) return;
+  sink.value = sink.value.slice(-24); prev = sinkText();
+}
+function commitSink() { flush(); sinkClear(); }
+let composing = false;
+sink.addEventListener('compositionstart', () => { composing = true; });
+sink.addEventListener('compositionend', () => { composing = false; queueFlush(); });
+sink.addEventListener('input', queueFlush);
+function down(id, sym, code) { pressed.set(id, [sym, code]); rkey(sym, code, true); }
+function up(id) { const k = pressed.get(id); if (!k) return false; pressed.delete(id); rkey(k[0], k[1], false); return true; }
+function releasePressed() { [...pressed.keys()].forEach(up); }
 sink.addEventListener('keydown', e => {
-  if (!rfb || viewOnly) return;
-  if (e.isComposing || e.keyCode === 229) { if (e.key === 'Backspace' && !sink.value) tap(0xFF08, 'Backspace'); return; }
-  const mod = e.ctrlKey || e.altKey || e.metaKey;
-  const sp = SPECIAL[e.key];
-  if (mod || (sp && e.key !== 'Backspace') || (e.key === 'Backspace' && !sink.value)) {
-    const sym = sp || (e.key.length === 1 ? keysymOf(e.key.toLowerCase()) : 0); if (!sym) return;
-    e.preventDefault(); sinkClear();
-    const ms = []; if (e.ctrlKey) ms.push(KS.Ctrl); if (e.altKey) ms.push(KS.Alt); if (e.metaKey) ms.push(KS.Super); if (e.shiftKey && (sp || mod)) ms.push(KS.Shift);
-    ms.forEach(([s, c]) => rkey(s, c, true)); tap(sym, e.code); ms.reverse().forEach(([s, c]) => rkey(s, c, false));
+  if (!rfb || viewOnly) { if (e.key !== 'Tab') e.preventDefault(); return; }
+  const k = e.key, id = e.code || k;
+  if (k === 'AltGraph') { up('ControlLeft'); up('AltRight'); return; }
+  if (e.isComposing || e.keyCode === 229 || k === 'Process' || k === 'Dead' || k === 'Unidentified') {
+    if (k === 'Backspace' && !sink.value) { e.preventDefault(); tap(0xFF08, 'Backspace'); }
+    return;
   }
+  if (k === 'Control' || k === 'Shift' || k === 'Alt' || k === 'Meta') {
+    const code = MODKEYS[e.code] ? e.code : k + 'Left';
+    if (k !== 'Shift') e.preventDefault();
+    if (!e.repeat) { flush(); down(id, MODKEYS[code], code); }
+    return;
+  }
+  if (k === 'CapsLock' || k === 'NumLock' || k === 'ScrollLock') return;         // ký tự đã phản ánh sẵn trạng thái này
+  if (k === 'Insert' && e.shiftKey) return;                                     // vài bộ gõ dán qua Shift+Insert: nhận tại chỗ
+  const mod = (e.ctrlKey || e.altKey || e.metaKey) && !e.getModifierState('AltGraph');
+  if (k === 'Backspace' && !mod && sink.value) return;                          // để ô nhập tự xóa, flush() sẽ gửi
+  const text = k.length <= 2 && [...k].length === 1;
+  if (text && !mod) return;                                                     // chữ thường: đi qua sự kiện input
+  let sym = NAMED[k];
+  if (!sym && text) {                                                           // phím tắt: Ctrl+C, Alt+F…
+    const m = /^(?:Key([A-Z])|Digit(\d))$/.exec(e.code);
+    sym = keysymOf(e.altKey && m ? (m[1] || m[2]).toLowerCase() : e.shiftKey ? k : k.toLowerCase());
+  }
+  if (!sym) return;
+  e.preventDefault(); commitSink(); down(id, sym, e.code || null);
 });
-sink.addEventListener('blur', () => { composing = false; sinkClear(); });
-$('#bSoft').onclick = () => { sinkWanted = true; sinkClear(); sink.focus({ preventScroll: true }); closeDock(); toast('Đã bật bàn phím điện thoại'); };
+sink.addEventListener('keyup', e => {
+  if (up(e.code || e.key)) e.preventDefault();
+  if (e.key === 'Meta') releasePressed();                                       // macOS không báo nhả phím khi đang giữ Cmd
+  if (held.size && (e.key.length === 1 || e.key === 'Enter')) { commitSink(); setTimeout(releaseLatched, 60); }
+});
+sink.addEventListener('blur', () => { composing = false; flush(); sinkClear(); releasePressed(); });
+// tiêu điểm lạc về trang/canvas thì kéo lại trước khi ký tự được chèn
+addEventListener('keydown', e => {
+  const a = document.activeElement;
+  if (ime === 'stream' && rfb && !viewOnly && !coarse && a !== sink && (a === document.body || stage.contains(a))) { e.stopImmediatePropagation(); sink.focus({ preventScroll: true }); }
+}, true);
+addEventListener('focus', () => { if (document.activeElement === document.body) focusRemote(); });
+$('#bSoft').onclick = () => { sinkWanted = true; sinkClear(); closeDock(); sink.focus({ preventScroll: true }); toast('Đã bật bàn phím ảo'); };
 
 /* ---------------------------------------------------------------- ĐỘ TRỄ */
 async function ping() {
@@ -2972,7 +3022,7 @@ show_url() {
   echo "  ${c_dim}• Không cần mật khẩu · link đổi mỗi khi tunnel chạy lại${c_0}"
   echo "  ${c_dim}• Link để dịch vụ ngoài ping giữ hoạt động: ${c_0}${c_b}$u/api/keepalive${c_0}"
   echo "  ${c_dim}• Thanh công cụ: bấm tay kéo ở mép PHẢI (Ctrl+Alt+M) · đổi vị trí trong Tùy biến${c_0}"
-  echo "  ${c_dim}• Gõ tiếng Việt: Telex bật sẵn, đổi VNI/OS ở mục Bàn phím${c_0}"
+  echo "  ${c_dim}• Gõ tiếng Việt bằng bộ gõ máy bạn (UniKey…), Telex/VNI của web ở mục Bàn phím${c_0}"
   echo "  ${c_dim}• Xem lại link: bash vps.sh url   ·   Tắt: bash vps.sh stop${c_0}"
   echo "${c_g}${RULE}${c_0}"
 }
