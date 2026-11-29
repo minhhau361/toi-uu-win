@@ -35,13 +35,22 @@ GRADLE_VER="8.10.2"   # Gradle tải trực tiếp (bản apt quá cũ, không c
 DNUM=1
 export DISPLAY=":$DNUM"
 GEOMETRY="${VPS_GEOMETRY:-1600x900}"
-WEB_PORT=8080
+WEB_PORT="${VPS_WEB_PORT:-8080}"
 VNC_PORT=5901
 NOVNC_VER="1.5.0"
 WM_FIX_VER=3         # tăng số này để ép áp lại cấu hình XFCE thuần + nút cửa sổ
 
 mkdir -p "$ROOT" "$HOME_DIR" "$RUN" "$LOG" "$ROOT/bin"
 chmod 700 "$RUN"
+
+# Chọn cổng web còn trống (Colab/Codespaces có thể đã dùng sẵn 8080)
+port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+if pgrep -f -- "$ROOT/server.py" >/dev/null 2>&1 && [ -s "$RUN/web.port" ]; then
+  WEB_PORT="$(cat "$RUN/web.port")"
+else
+  while port_busy "$WEB_PORT"; do WEB_PORT=$((WEB_PORT + 1)); done
+fi
+echo "$WEB_PORT" > "$RUN/web.port"
 
 # -----------------------------------------------------------------------------
 #  Gói hệ thống (apt)
@@ -62,8 +71,6 @@ APT_PKGS=(
   procps psmisc curl wget git unzip zip nano htop ca-certificates
   # Java + Maven (Gradle tải riêng bên dưới)
   maven
-  # Python cho web server (aiohttp)
-  python3 python3-aiohttp
   # XFCE
   xfce4-session xfwm4 xfce4-panel xfdesktop4 xfce4-terminal thunar
   xfce4-settings xfconf exo-utils xfce4-appfinder xfce4-notifyd
@@ -1644,11 +1651,17 @@ ensure_env() {
 
 # Web server chạy bằng Python HỆ THỐNG (PATH của sandbox có thể trỏ tới python khác, thiếu aiohttp)
 PYBIN=/usr/bin/python3
+[ -x "$PYBIN" ] || PYBIN="$(command -v python3 2>/dev/null)"
+has_aiohttp() { "$PYBIN" -c 'import aiohttp' >/dev/null 2>&1; }
+inst_aiohttp() {
+  apt_do install -y --no-install-recommends python3-aiohttp && has_aiohttp && return 0
+  "$PYBIN" -m pip install -q --break-system-packages aiohttp 2>&1 \
+    || "$PYBIN" -m pip install -q aiohttp
+}
 ensure_pybin() {
-  "$PYBIN" -c 'import aiohttp' >/dev/null 2>&1 && return 0
-  run_task "Đang cài python3-aiohttp" "aiohttp" apt_do install -y --reinstall python3-aiohttp || true
-  "$PYBIN" -c 'import aiohttp' >/dev/null 2>&1 \
-    || die "Python hệ thống ($PYBIN) vẫn thiếu aiohttp. Thử: sudo apt-get install --reinstall python3-aiohttp"
+  has_aiohttp && return 0
+  run_task "Đang cài aiohttp cho Python" "aiohttp" inst_aiohttp || true
+  has_aiohttp || die "Python ($PYBIN) vẫn thiếu aiohttp. Thử: $PYBIN -m pip install aiohttp"
 }
 
 # Một số bản Debian/Ubuntu chỉ có Xtigervnc: tạo tên Xvnc cho script
