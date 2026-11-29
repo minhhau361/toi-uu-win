@@ -815,7 +815,7 @@ NOSTORE = {"Cache-Control": "no-store"}
 xping = {"total": 0, "last": 0.0, "path": "", "ua": "", "cc": "", "ts": deque(maxlen=120)}
 tabping = {"last": 0.0}
 mon = {"t": 0.0, "n": 0, "web": [], "x": False, "tunnel": {"url": "", "ok": None, "ms": 0, "code": 0}}
-TUN_RE = re.compile(rb"https://[a-z0-9-]+\.trycloudflare\.com")
+TUN_RE = re.compile(rb"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com")
 
 
 @web.middleware
@@ -2770,11 +2770,37 @@ xvnc_ready() { xset q >/dev/null 2>&1; }
 xfce_ready() { is_up "[x]fce4-session"; }
 xfce_gpu_ready() { is_up "[x]fce4-session" && is_up "[x]fwm4"; }
 web_ready()  { curl -fs -m 2 -o /dev/null "http://127.0.0.1:$WEB_PORT/"; }
-tunnel_url() { grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG/cloudflared.log" 2>/dev/null | head -1; }
-tunnel_ready() { [ -n "$(tunnel_url)" ]; }
-link_ok() {
-  local u; u="$(tunnel_url)"; [ -n "$u" ] || return 1
-  [ "$(curl -s -o /dev/null -m 4 -w '%{http_code}' "$u/" 2>/dev/null)" = "200" ]
+tunnel_url() {
+  grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG/cloudflared.log" 2>/dev/null \
+    | grep -v '^https://api\.' | head -n 1
+}
+
+# cloudflared đã đăng ký kết nối với Cloudflare chưa (endpoint /ready, dự phòng bằng log)
+tunnel_conn_ok() {
+  local p code
+  p="$(cat "$RUN/cf.port" 2>/dev/null)"
+  code="$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://127.0.0.1:${p:-0}/ready" 2>/dev/null)"
+  case "$code" in
+    200) return 0 ;;
+    000|"") grep -aq 'Registered tunnel connection' "$LOG/cloudflared.log" 2>/dev/null ;;
+    *) return 1 ;;
+  esac
+}
+
+tunnel_ready() { [ -n "$(tunnel_url)" ] && tunnel_conn_ok; }
+
+# Dừng chờ sớm nếu cloudflared đã chết (bị rate-limit, lỗi mạng...)
+tunnel_ready_or_dead() { tunnel_ready || ! is_up "[c]loudflared.*--url"; }
+
+# Mã HTTP của link công khai (000 = không phân giải/nối được từ máy này, chưa chắc là link hỏng)
+link_code() {
+  local u; u="$(tunnel_url)"; [ -n "$u" ] || { echo 000; return; }
+  curl -s -o /dev/null -m 6 -w '%{http_code}' -H 'X-VPS-Src: self' "$u/api/keepalive" 2>/dev/null || echo 000
+}
+link_ok() { [ "$(link_code)" = "200" ]; }
+# Link chắc chắn hỏng: Cloudflare trả 530/502/... (tunnel không có kết nối phía sau)
+link_bad() {
+  case "$(link_code)" in 200|000|"") return 1 ;; *) return 0 ;; esac
 }
 
 start_xvnc() {
@@ -2972,11 +2998,14 @@ start_xfce() {
 start_web() {
   local sum; sum="$(cksum < "$ROOT/server.py" | cut -d' ' -f1)"
   if is_up "$ROOT/server.py"; then
-    if [ "$(cat "$RUN/server.sum" 2>/dev/null)" = "$sum" ]; then
+    local alive=0 i
+    for i in 1 2 3; do web_ready && { alive=1; break; }; sleep 1; done
+    if [ "$alive" = 1 ] && [ "$(cat "$RUN/server.sum" 2>/dev/null)" = "$sum" ]; then
       ok "Web server + clipboard ${c_dim}(đã chạy sẵn)${c_0}"; return 0
     fi
-    note "Phát hiện server.py mới → khởi động lại web server."
+    note "Web server treo hoặc có bản mới → khởi động lại."
     pkill -f -- "$ROOT/server.py" 2>/dev/null || true; sleep 1
+    pkill -9 -f -- "$ROOT/server.py" 2>/dev/null || true
   fi
   echo "$sum" > "$RUN/server.sum"
   detach web "$PYBIN" "$ROOT/server.py"
@@ -2987,24 +3016,60 @@ start_web() {
   fi
 }
 
-start_tunnel() {
-  if is_up "[c]loudflared.*--url" && tunnel_ready; then ok "Cloudflare tunnel ${c_dim}(đã chạy sẵn)${c_0}"; return 0; fi
+stop_tunnel_proc() {
   pkill -f "[c]loudflared.*--url" 2>/dev/null || true
   sleep 1
+  pkill -9 -f "[c]loudflared.*--url" 2>/dev/null || true
+}
+
+launch_tunnel() {
+  local proto="$1" mp=20241
+  while port_busy "$mp"; do mp=$((mp + 1)); done
+  echo "$mp" > "$RUN/cf.port"
   : > "$LOG/cloudflared.log"
-  detach cloudflared "$ROOT/bin/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$WEB_PORT"
-  if ! wait_for "Đang xin link công khai từ Cloudflare" 90 \
-       "Chưa có link lúc này là BÌNH THƯỜNG – thường mất 5–20 giây, cứ đợi." tunnel_ready; then
-    warn "Quá 90 giây chưa có link – xem $LOG/cloudflared.log hoặc chạy: bash vps.sh restart"
-    return 1
+  detach cloudflared "$ROOT/bin/cloudflared" tunnel --no-autoupdate \
+    --protocol "$proto" --edge-ip-version 4 \
+    --metrics "127.0.0.1:$mp" --url "http://127.0.0.1:$WEB_PORT"
+}
+
+# Chỉ trả về 0 khi tunnel đã kết nối thật (và link mở được, hoặc không kiểm tra được từ máy này)
+start_tunnel() {
+  if is_up "[c]loudflared.*--url" && tunnel_ready && ! link_bad; then
+    ok "Cloudflare tunnel ${c_dim}(đã chạy sẵn, đang kết nối)${c_0}"; return 0
   fi
-  ok "Đã nhận link từ Cloudflare ${c_dim}($(fmt_time "$WAITED"))${c_0}"
-  if wait_for "Đang chờ link mở được (DNS lan truyền)" 60 \
-       "Thêm 5–30 giây để trình duyệt vào được link." link_ok; then
-    ok "Link đã mở được ${c_dim}($(fmt_time "$WAITED"))${c_0}"
-  else
-    warn "Link chưa phản hồi 200 – vẫn thử mở sau ít giây nữa, thường là được."
-  fi
+  rm -f "$ROOT/url.txt"
+  local try proto
+  for try in 1 2 3 4; do
+    proto=http2; [ "$try" -ge 3 ] && proto=auto        # 2 lần đầu http2 (ổn định), sau đó thử QUIC
+    stop_tunnel_proc
+    if [ "$try" -gt 1 ]; then
+      local extra=0
+      grep -aqiE 'too many requests|429|1015|failed to request quick tunnel' "$LOG/cloudflared.log" 2>/dev/null && extra=20
+      sleep $((try * 4 + extra))                        # chờ lâu hơn khi bị giới hạn tần suất
+    fi
+    launch_tunnel "$proto"
+    wait_for "Đang xin link Cloudflare (lần $try/4, $proto)" 60 \
+      "Thường 5–20 giây. Chỉ in link khi tunnel đã kết nối thật." tunnel_ready_or_dead || true
+    if ! tunnel_ready; then
+      warn "Lần $try: tunnel chưa kết nối được → thử lại"
+      note "$(tail_line "$LOG/cloudflared.log")"
+      continue
+    fi
+    ok "Tunnel đã kết nối ${c_dim}($(fmt_time "$WAITED"))${c_0}"
+    if wait_for "Đang chờ link mở được (DNS lan truyền)" 75 \
+         "Thêm 5–30 giây để link vào được." link_ok; then
+      ok "Link đã mở được ${c_dim}($(fmt_time "$WAITED"))${c_0}"; return 0
+    fi
+    if link_bad; then
+      warn "Lần $try: Cloudflare báo lỗi ($(link_code)) → tạo tunnel mới"; continue
+    fi
+    # Không phân giải được từ chính máy này nhưng tunnel đã đăng ký → link thường vẫn vào được từ ngoài
+    warn "Máy này chưa phân giải được link, nhưng tunnel đã kết nối – thường vẫn mở được từ trình duyệt."
+    return 0
+  done
+  stop_tunnel_proc
+  warn "Không tạo được tunnel ổn định sau 4 lần. Xem $LOG/cloudflared.log"
+  return 1
 }
 
 show_url() {
@@ -3020,6 +3085,7 @@ show_url() {
   echo "      ${c_bold}${c_b}$u${c_0}"
   echo
   echo "  ${c_dim}• Không cần mật khẩu · link đổi mỗi khi tunnel chạy lại${c_0}"
+  echo "  ${c_dim}• Gặp lỗi 530/1033: đợi ~10 giây rồi F5 (script tự dựng lại tunnel nếu rớt)${c_0}"
   echo "  ${c_dim}• Link để dịch vụ ngoài ping giữ hoạt động: ${c_0}${c_b}$u/api/keepalive${c_0}"
   echo "  ${c_dim}• Thanh công cụ: bấm tay kéo ở mép PHẢI (Ctrl+Alt+M) · đổi vị trí trong Tùy biến${c_0}"
   echo "  ${c_dim}• Gõ tiếng Việt bằng bộ gõ máy bạn (UniKey…), Telex/VNI của web ở mục Bàn phím${c_0}"
@@ -3039,7 +3105,6 @@ ensure_services() {
   start_web
 }
 
-ensure_all() { ensure_services || return 1; start_tunnel; }
 
 stop_all() {
   local p
@@ -3047,7 +3112,7 @@ stop_all() {
     pkill -f -- "$p" 2>/dev/null || true
   done
   sleep 1
-  rm -f "/tmp/.X${DNUM}-lock" "/tmp/.X11-unix/X${DNUM}" "$RUN/bus" "$RUN/server.sum" "$RUN/pulse.sock" "$RUN/gpu.json" "$RUN/gpu.dev" "$RUN/gpu.nosession"
+  rm -f "/tmp/.X${DNUM}-lock" "/tmp/.X11-unix/X${DNUM}" "$RUN/bus" "$RUN/server.sum" "$RUN/pulse.sock" "$RUN/gpu.json" "$RUN/gpu.dev" "$RUN/gpu.nosession" "$RUN/cf.port" "$ROOT/url.txt"
 }
 
 status() {
@@ -3060,23 +3125,37 @@ status() {
   show_url || true
 }
 
+tunnel_healthy() {
+  is_up "[c]loudflared.*--url" || return 1
+  tunnel_conn_ok || return 1
+  link_bad && { sleep 3; link_bad && return 1; }      # cho phép 1 lần chập chờn
+  return 0
+}
+
 monitor() {
-  local last cur n=0 t0=$SECONDS
+  local last cur n=0 t0=$SECONDS bad=0
   last="$(tunnel_url)"
   trap 'spin_end; echo; ok "Đã thoát màn hình theo dõi. Desktop vẫn chạy nền."; note "Dừng hẳn: bash vps.sh stop"; exit 0' INT TERM
   echo
-  info "Đang giữ desktop chạy và tự khởi động lại dịch vụ nếu bị tắt."
+  info "Đang giữ desktop chạy, tự sửa dịch vụ và tunnel nếu bị lỗi."
   note "Ctrl+C chỉ thoát màn hình này, desktop vẫn chạy nền."
   [ "$IS_TTY" = 1 ] && printf '\e[?25l'
   while true; do
     if [ "$IS_TTY" = 1 ]; then
-      printf '\r\e[2K  %s●%s Đang chạy  %s· %s ·  giám sát mỗi 15 giây%s' "$c_g" "$c_0" "$c_dim" "$(fmt_time $((SECONDS - t0)))" "$c_0"
+      printf '\r\e[2K  %s●%s Đang chạy  %s· %s ·  giám sát mỗi 20 giây%s' "$c_g" "$c_0" "$c_dim" "$(fmt_time $((SECONDS - t0)))" "$c_0"
     fi
     sleep 1; n=$((n + 1))
-    if (( n % 15 == 0 )); then
-      ensure_all >/dev/null 2>&1
+    if (( n % 20 == 0 )); then
+      ensure_services >/dev/null 2>&1 || true
+      if tunnel_healthy; then bad=0; else bad=$((bad + 1)); fi
+      if (( bad >= 2 )); then                          # hỏng 2 lần liên tiếp (~40 giây) → dựng lại
+        bad=0; spin_end
+        warn "Tunnel mất kết nối / link lỗi → đang tạo lại…"
+        start_tunnel >/dev/null 2>&1 || true
+        [ "$IS_TTY" = 1 ] && printf '\e[?25l'
+      fi
       cur="$(tunnel_url)"
-      if [ -n "$cur" ] && [ "$cur" != "$last" ]; then
+      if [ -n "$cur" ] && [ "$cur" != "$last" ] && tunnel_conn_ok; then
         last="$cur"; spin_end; [ "$IS_TTY" = 1 ] && printf '\e[?25l'
         warn "Tunnel đổi link!"; show_url
       fi
@@ -3146,6 +3225,9 @@ step "Khởi động desktop"
 ensure_services || die "Khởi động thất bại. Chạy: bash vps.sh logs"
 
 step "Tạo link truy cập"
-start_tunnel
-show_url
+if start_tunnel; then
+  show_url
+else
+  warn "Chưa có link ổn định – đang giữ desktop chạy và tự thử lại tunnel trong nền."
+fi
 monitor
